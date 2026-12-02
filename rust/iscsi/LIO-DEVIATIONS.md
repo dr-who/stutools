@@ -119,3 +119,67 @@ Candidates, the clause not yet checked against the text:
   refusal (2/04/0Bh) and after it GOOD, so the change itself was seen at once.
 - **Window observation (same run):** the standby answers (2/04/0Bh), then 6/2A/06, then GOOD. No BUSY and no
   CHECK CONDITION 2/04/0Ah were seen, so LIO changes the state atomically (SPC-4 5.15.2.5 a and b do not apply).
+
+## Found by the SET TARGET PORT GROUPS parameter list length of zero (spit-pr-ram, 2026-11-17)
+
+- **19. A parameter list length of zero is refused with INVALID FIELD IN CDB.**
+  SPC-3 6.31: "A parameter list length of zero specifies that no data shall be transferred, and that no change shall be
+  made in the asymmetric access state of any target port groups." The length is valid, so the command shall not be refused
+  for it. LIO refuses it with CHECK CONDITION 5/24/00. The state is unchanged (active/optimized before and after), so the
+  refusal is harmless, but the command does not complete as the standard says. Reproduced in two runs (2026-11-17). Test:
+  `rust/src/iscsi/alua.rs`, case "SPC-3 6.31 SET TARGET PORT GROUPS with a parameter list length of zero" in the mpio
+  section. Control: the state check after it ("no state change for a parameter list length of zero") passes.
+
+## Found by the MAINTENANCE IN reserved service action (spit-pr-ram, 2026-11-17)
+
+- **20. A reserved service action is refused with INVALID COMMAND OPERATION CODE, not INVALID FIELD IN CDB.**
+  SPC-3 4.3.1: "If a logical unit receives a reserved CDB code value in a field other than the OPERATION CODE field, then
+  the logical unit shall terminate the command with CHECK CONDITION status ... INVALID FIELD IN CDB." Service action 1Fh of
+  MAINTENANCE IN (opcode A3h) is reserved, so the answer shall be 5/24/00. LIO answers 5/20/00. Reproduced in two runs
+  (2026-11-17). Test: `rust/src/iscsi/alua.rs`, case "SPC-3 6.25 MAINTENANCE IN with reserved service action 1Fh refused"
+  in the mpio section. Control: the REPORT TARGET PORT GROUPS case with the valid service action passes.
+
+## Found by the standby port cases (spit-alua-ram and spit-aaa-ram LUN 2, 2026-11-24)
+
+- **21. MODE SENSE (10) and MODE SELECT (10) through a standby port are refused with 2/04/0Bh.**
+  SPC-3 5.8.2.4.4 lists MODE SELECT (d) and MODE SENSE (e) among the commands the device server "shall support" in the
+  standby state, when it supports them in active/optimized. LIO serves them in the active state and refuses them in
+  standby with NOT READY, LOGICAL UNIT NOT ACCESSIBLE, TARGET PORT IN STANDBY STATE (04h/0Bh). Reproduced on
+  spit-alua-ram (LUN 0, group standby) and spit-aaa-ram (LUN 2, portals 127.0.0.23 to .25 in standby). Test:
+  `rust/src/iscsi/standby_cases.rs`, "standby: MODE SENSE (10)" and "standby: SPC-3 6.8 MODE SELECT (10) of the current
+  Caching page" in the mpio section. Controls: INQUIRY, REPORT LUNS, REPORT TARGET PORT GROUPS, REQUEST SENSE and the
+  PERSISTENT RESERVE commands pass on the same standby port.
+
+## Found by the SPC-3 5.6.3 exceptions (spit-pr-ram, three initiators, 2026-11-25)
+
+- **22. RESERVE(6) and RELEASE(6) from a registered non-holder under a registrants only reservation return RESERVATION
+  CONFLICT.** SPC-3 5.6.3 b): a RESERVE(6) or RELEASE(6) from "an I_T nexus that is registered if a registrants only or
+  all registrants type persistent reservation is present" shall complete with GOOD status and change nothing (CRH set).
+  LIO conflicts. Reproduced on spit-pr-ram: B registered (checked by READ KEYS first), A holds type 5, RESERVE(6) and
+  RELEASE(6) from B return RESERVATION CONFLICT, and the holder stays A. The holder's own RESERVE(6) and RELEASE(6) pass,
+  as does C's (unregistered) RESERVE(6) conflict. Test: `rust/src/iscsi/pr_move.rs`, `spc2_exceptions`, called from
+  `reservations.rs` when CRH is set.
+
+## Found by the RECEIVE COPY RESULTS OPERATING PARAMETERS cases (spit-pr-ram, 2026-11-25)
+
+- **23. OPERATING PARAMETERS data has a non-zero reserved byte.** SPC-3 6.17.4 and table 139 define bytes 4 to 7 as
+  reserved. SPC-3 3.3.9: "A reserved bit, byte, word or field shall be set to zero". LIO returns byte 4 as 01h (bytes 4
+  to 7 are 01 00 00 00), with CHECK CONDITION absent and GOOD status. Reproduced in two runs (2026-11-25). Test:
+  `rust/src/iscsi/operating_parameters_cases.rs`, case "SPC-3 6.17.4 OPERATING PARAMETERS data (table 139)" in the disk
+  section. Controls: the command is GOOD (the EXTENDED COPY listed branch runs because LIO lists EXTENDED COPY), and the
+  AVAILABLE DATA check passes. tgt refuses the service action (EXTENDED COPY not listed), so the case passes there.
+
+## Found by the destructive cases on the designated LUN (spit-pr-ram, 2026-11-25)
+
+- **24. FORMAT UNIT is not implemented.** SBC-3 table 34 (command 04h) lists FORMAT UNIT as mandatory for direct access
+  devices, and SBC-3 5.3.1 defines it. LIO refuses every form (no parameter data, a short header of zeros, a LONGLIST
+  header, a PROTECTION FIELD USAGE and an initialization pattern) with CHECK CONDITION 5/20/00 (INVALID COMMAND OPERATION
+  CODE). REPORT SUPPORTED OPERATION CODES also says it is not supported (one_command SUPPORT 001b). The designated RAM LUN
+  was not formatted. Reproduced in two runs (2026-11-25). Test: `rust/src/iscsi/format_cases.rs` (run with `--destructive`
+  on the designated LUN), and the existing "SBC-3 53 FORMAT UNIT" row (RSOC agrees).
+
+- **25. A medium error on a fileio backstore is reported as NOT READY 2/08/00, not MEDIUM ERROR.** SBC-3 4.18.1 requires a
+  MEDIUM ERROR (3) for an unrecovered medium error. A LUN fileio backstore on /dev/mapper/spit-fault (a dm error region at
+  LBA 2048 to 2175) answers both READ (10) and WRITE (10) of LBA 2048 with CHECK CONDITION 2/08/00 (LOGICAL UNIT
+  COMMUNICATION FAILURE). The tgt LUN on the same device answers 3/11/00. Reproduced in two runs (2026-11-25, target
+  spit-wce-fault, `--fault-lba 2048`). Test: `rust/src/iscsi/media_fault_cases.rs`.
