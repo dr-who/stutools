@@ -24,6 +24,8 @@ pub const PR_CLEAR: u8 = 0x03;
 pub const PR_PREEMPT: u8 = 0x04;
 pub const PR_PREEMPT_AND_ABORT: u8 = 0x05;
 pub const PR_REGISTER_AND_IGNORE: u8 = 0x06;
+/// SPC-3 6.12.4: the REGISTER AND MOVE service action (table 9 parameter list).
+pub const PR_REGISTER_AND_MOVE: u8 = 0x07;
 
 /// Reservation types (SPC-6 6.15.3), in the type field with the LU scope (0).
 pub const PR_WRITE_EXCLUSIVE: u8 = 0x01;

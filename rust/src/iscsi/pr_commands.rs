@@ -150,6 +150,8 @@ pub(super) struct FullStatus {
     pub(super) holder: bool,
     pub(super) all_ports: bool,
     pub(super) protocol: u8,
+    /// The relative target port the registration is on (READ FULL STATUS bytes 16 to 19, SPC-3 6.16.2).
+    pub(super) relative_port: u32,
     /// The TransportID as text: an iSCSI name and ISID (`iqn...,i,0x80a153500001`), or a SAS address
     /// (`sas 0x5000cca2...`).
     pub(super) transport: String,
@@ -187,6 +189,7 @@ pub(super) fn parse_full_status(d: &[u8]) -> Vec<FullStatus> {
             holder: d[i + 12] & 0x01 != 0,
             all_ports: d[i + 12] & 0x02 != 0,
             protocol: id.first().copied().unwrap_or(0xff) & 0x0f,
+            relative_port: scsi::be32(d, i + 16).unwrap_or(0),
             transport,
         });
         i += 24 + len;

@@ -15,12 +15,14 @@ use super::path::Path;
 use super::seen::Seen;
 use super::{
     alua, ats_race, block_commands, block_io, bulk_integrity, cache_integrity, cdb_lengths,
-    coherence, compare_and_write, data_path, disk, feature_sets, header_digest, health_cases,
-    host_traces, inquiry_framing, log_sense_cases, media_fault_cases, mode_block_descriptors,
-    mode_select_change, mode_select_pages, odx, optional_commands, pr_command_set, pr_empty_state,
-    pr_ports, pr_single_nexus, provisioning, report_luns_cases, reservations, six_byte_io,
-    spc_commands, spc2_reservations, standby_cases, start_stop_cases, task_management,
-    unavailable_cases, unlisted_lun, verify_cases, vpd_framing, windows, windows_device_rules,
+    change_aliases_cases, coherence, compare_and_write, data_path, disk, feature_sets,
+    format_cases, header_digest, health_cases, host_traces, inquiry_framing, log_sense_cases,
+    media_fault_cases, mode_block_descriptors, mode_select_change, mode_select_pages, odx,
+    operating_parameters_cases, optional_commands, power_cycle_cases, pr_command_set,
+    pr_empty_state, pr_ports, pr_single_nexus, prevent_removal_cases, provisioning,
+    report_luns_cases, reservations, six_byte_io, spc_commands, spc2_reservations, standby_cases,
+    start_stop_cases, task_management, unavailable_cases, unlisted_lun, verify_cases, vpd_framing,
+    windows, windows_device_rules, xcopy_cases,
 };
 use crate::compliance::{Case, ScsiLevel};
 
@@ -51,12 +53,15 @@ pub(super) struct Target<'a> {
     pub protocol_level: Option<u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     targets: &[Target],
     initiator: &str,
     second: Option<&str>,
     third: Option<&str>,
     fault_lba: Option<u32>,
+    destructive: bool,
+    power_cycle: Option<&str>,
     levels: &[ScsiLevel],
     cases: &mut Vec<Case>,
 ) {
@@ -151,12 +156,20 @@ pub(super) fn run(
         mode_block_descriptors::run(&mut s, &name, &disk, cases);
         cdb_lengths::run(&mut s, &name, &disk, cases);
         optional_commands::run(&mut s, &name, cases);
+        change_aliases_cases::run(&mut s, &name, cases);
+        prevent_removal_cases::run(&mut s, &name, cases);
+        operating_parameters_cases::run(&mut s, &name, cases);
+        xcopy_cases::run(&mut s, &name, cases);
         host_traces::linux(&mut s, &name, &disk, cases);
         let io = block_io::run(&mut s, &name, &disk, cases, &mut seen);
         verify_cases::run(&mut s, &name, &disk, cases);
         let (reads6, writes6) = six_byte_io::run(&mut s, &name, &disk, cases);
         bulk_integrity::run(&mut s, &name, &disk, reads6 && writes6, cases);
         cache_integrity::run(&mut s, &name, &disk, cases);
+        // The designated test LUN: the LIO RAM LUN of spit-pr-ram, LUN 0.
+        let designated = t.path.target.ends_with(":spit-pr-ram") && t.path.lun == 0;
+        // SBC-3 5.3: destructive, so only on the designated LUN and only with --destructive.
+        format_cases::run(&mut s, &name, designated && destructive, cases);
         coherence::run(t.path, initiator, second, t.creds, &name, cases);
         data_path::run(t.path, initiator, second, t.creds, &name, &disk, cases);
         let thin = provisioning::run(&mut s, &name, &disk, cases, &mut seen);
@@ -296,6 +309,10 @@ pub(super) fn run(
                     false,
                 );
             }
+        }
+        // SPC-3 5.6.4.1 and SBC-3 4.15.9: last, because the restart drops every session of the target.
+        if let Some(cmd) = power_cycle.filter(|_| designated) {
+            power_cycle_cases::run(t.path, initiator, t.creds, &name, cmd, cases);
         }
     }
 }

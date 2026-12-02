@@ -101,7 +101,7 @@ pub(super) fn transition(
                 cases,
                 SECTION,
                 label(&format!(
-                    "transition window: reads through group {} answer only as 5.15.2.5 allows",
+                    "SPC-3 5.8.2.5 transition window: reads through group {} answer only as the standard allows",
                     g.id
                 )),
                 "GOOD, BUSY, CHECK CONDITION 2/04/0ah or 2/04/0bh",
@@ -121,7 +121,7 @@ pub(super) fn transition(
             super::cases::record(
                 cases,
                 SECTION,
-                label("transition window: a portal in the moving group"),
+                label("SPC-3 5.8.2.5 transition window: a portal in the moving group"),
                 "a second portal in group",
                 "none reachable, window not probed",
                 true,
@@ -149,7 +149,7 @@ pub(super) fn transition(
         record(
             cases,
             SECTION,
-            label("the other nexus is told ASYMMETRIC ACCESS STATE CHANGED"),
+            label("SPC-3 5.8.2.5 the other nexus is told ASYMMETRIC ACCESS STATE CHANGED"),
             "2Ah/06h",
             show_attentions(&seen_by_watcher),
             seen_by_watcher.contains(&(0x2a, 0x06)),
@@ -186,4 +186,47 @@ pub(super) fn transition(
     }
     let _ = unit_attentions(s);
     let _ = watcher.logout();
+}
+
+/// SET TARGET PORT GROUPS asks for states a group may not be set to, and each is refused with INVALID FIELD
+/// IN PARAMETER LIST (SPC-3 6.31, 5/26/00) and changes nothing: "transitioning" (0Fh) is what the target
+/// reports while it moves a group, never a state to ask for, and a state the group does not support (its
+/// supported states, REPORT TARGET PORT GROUPS) is not one the target can take.
+pub(super) fn refusals(s: &mut Port, name: &str, groups: &[Group], cases: &mut Vec<Case>) {
+    let label = |what: &str| format!("{name} {what}");
+    let Some(g) = groups.first() else {
+        return;
+    };
+    let mut asks: Vec<(u8, &str)> = vec![(0xf, "transitioning (0Fh)")];
+    if let Some(unsupported) = [0x4u8, 0x3, 0x2, 0x1, 0x0]
+        .into_iter()
+        .find(|&t| g.supported & state_bit(t) == 0)
+    {
+        asks.push((unsupported, scsi::state_name(unsupported)));
+    }
+    for (state, what) in asks {
+        let sent = ops::set_port_group_state(s, g.id, state);
+        super::cases::expect(
+            cases,
+            SECTION,
+            label(&format!(
+                "SPC-3 6.31 SET TARGET PORT GROUPS group {} to {what} refused: INVALID FIELD IN PARAMETER LIST",
+                g.id
+            )),
+            &[Want::Ascq(0x5, 0x26, 0x00)],
+            sent,
+        );
+        let now = current_state(s, g.id);
+        record(
+            cases,
+            SECTION,
+            label(&format!(
+                "SPC-3 6.31 the refused SET of group {} to {what} changed nothing",
+                g.id
+            )),
+            scsi::state_name(g.state),
+            now.map_or("missing", scsi::state_name),
+            now == Some(g.state),
+        );
+    }
 }

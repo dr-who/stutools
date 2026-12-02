@@ -500,9 +500,8 @@ pub(super) fn establish(
     if !response.transit || response.next != Stage::FullFeature as u8 {
         return Err("target did not reach full feature phase".into());
     }
-    if response.tsih == 0 {
-        return Err("target did not assign a session handle".into());
-    }
+    // A target that assigns no session handle is judged by login_phase_cases; the login carries on so the
+    // rest of the suite still runs against it. The connection needs no handle for its first login.
     let digest = |key: &str| value(&response.text, key) == Some("CRC32C");
     // RFC 7143 13.12: a declarative key; a target that does not declare it takes the default.
     let max_recv = match value(&response.text, "MaxRecvDataSegmentLength") {

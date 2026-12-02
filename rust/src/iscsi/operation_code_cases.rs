@@ -93,6 +93,28 @@ pub(super) fn operation_codes(
             show_one(&one),
             ok,
         );
+        // SPC-3 6.23.3 (ISO/IEC 14776-453): the CDB usage map of READ (10). The first byte is the operation code, and
+        // a field the device evaluates has all its bits set to one: the LOGICAL BLOCK ADDRESS (CDB bytes 2 to 5) and
+        // the TRANSFER LENGTH (bytes 7 and 8).
+        let problems = match &one {
+            Ok(o) if o.status == 0 => one_command_usage_problems(&o.data),
+            _ => vec!["no answer".to_string()],
+        };
+        record(
+            cases,
+            SECTION,
+            label(
+                name,
+                "SPC-3 6.23.3 one_command (001b) for READ (10): CDB usage map",
+            ),
+            "reserved SUPPORT not used; usage data starts 28h; LBA and TRANSFER LENGTH bits all one",
+            if problems.is_empty() {
+                "usage map as 6.23.3 requires".to_string()
+            } else {
+                problems.join("; ")
+            },
+            problems.is_empty(),
+        );
         // SPC-6 6.32.3: 010b names an operation code with service actions: READ CAPACITY (16).
         let both = rsoc_one(s, 0x9e, Some(0x10));
         let ok = matches!(&both, Ok(o) if o.status == 0 && o.data[1] & 0x07 == 0x03 && be16(&o.data, 2) == 16);
@@ -174,6 +196,45 @@ pub(super) fn operation_codes(
     }
 }
 
+/// Every way the one_command parameter data in `d` breaks SPC-3 6.23.3 for READ (10).
+fn one_command_usage_problems(d: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    if d.len() < 4 {
+        return vec![format!(
+            "data is {} bytes, 4 needed before the CDB usage data",
+            d.len()
+        )];
+    }
+    // Table 158: 010b, 100b, 110b and 111b are reserved.
+    let support = d[1] & 0x07;
+    if matches!(support, 0b010 | 0b100 | 0b110 | 0b111) {
+        out.push(format!("SUPPORT {support:03b}b is reserved (table 158)"));
+    }
+    let size = be16(d, 2) as usize;
+    let Some(usage) = d.get(4..4 + size) else {
+        return vec![format!("CDB SIZE {size} runs past the data")];
+    };
+    if usage.first() != Some(&0x28) {
+        out.push(format!(
+            "first usage byte {:02x}h, the operation code is 28h",
+            usage[0]
+        ));
+    }
+    for (i, name) in [(2usize, "LBA"), (7, "TRANSFER LENGTH")] {
+        let len = if name == "LBA" { 4 } else { 2 };
+        for b in i..i + len {
+            if usage.get(b).copied() != Some(0xff) {
+                out.push(format!(
+                    "{name} usage byte {b} is {:02x}h, all bits of an evaluated field are one",
+                    usage.get(b).copied().unwrap_or(0)
+                ));
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn show_one(r: &Result<Outcome>) -> String {
     match r {
         Ok(o) if o.status == 0 => format!(
@@ -183,5 +244,34 @@ pub(super) fn show_one(r: &Result<Outcome>) -> String {
         ),
         Ok(o) => super::cases::describe(o),
         Err(e) => e.clone(),
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::one_command_usage_problems;
+
+    /// SPC-3 6.23.3: READ (10) with SUPPORT 011b, CDB SIZE 10, the LBA and TRANSFER LENGTH bits all set.
+    fn good() -> Vec<u8> {
+        vec![
+            0x00, 0x03, 0x00, 0x0a, 0x28, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0x00,
+        ]
+    }
+
+    #[test]
+    fn a_conforming_usage_map_has_no_problems() {
+        assert!(one_command_usage_problems(&good()).is_empty());
+    }
+
+    #[test]
+    fn a_reserved_support_value_an_unset_lba_bit_and_a_wrong_opcode_are_found() {
+        let mut d = good();
+        d[1] = 0x02;
+        d[4 + 3] = 0x0f;
+        d[4] = 0x2a;
+        let p = one_command_usage_problems(&d);
+        assert!(p.iter().any(|m| m.contains("reserved")), "{p:?}");
+        assert!(p.iter().any(|m| m.contains("LBA")), "{p:?}");
+        assert!(p.iter().any(|m| m.contains("28h")), "{p:?}");
     }
 }

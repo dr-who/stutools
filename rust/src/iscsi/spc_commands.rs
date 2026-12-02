@@ -19,7 +19,7 @@ pub(super) fn run(s: &mut Port, name: &str, cases: &mut Vec<Case>, seen: &mut Se
         s.command(&[0, 0, 0, 0, 0, 0], 0, None),
     );
     seen.answer("TEST UNIT READY", SECTION, &tur);
-    // SPC-6 6.30: an 8-byte header, then 8 bytes per LUN; this target's LUN 0 is listed.
+    // SPC-6 6.30: an 8-byte header, then 8 bytes per LUN; LUN 0 is listed.
     let luns = s.command(&[0xa0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], 256, None);
     let (passed, o) = expect(
         cases,
@@ -30,7 +30,9 @@ pub(super) fn run(s: &mut Port, name: &str, cases: &mut Vec<Case>, seen: &mut Se
     );
     let listed = o.as_ref().is_some_and(|o| {
         let len = scsi::be32(&o.data, 0).unwrap_or(u32::MAX) as usize;
-        len.is_multiple_of(8) && len >= 8 && o.data.get(8..16) == Some(&[0u8; 8])
+        // SPC-3 6.21 does not order the list: LUN 0 is listed wherever its 8-byte entry falls.
+        let entries = o.data.get(8..(8 + len).min(o.data.len())).unwrap_or(&[]);
+        len.is_multiple_of(8) && len >= 8 && entries.as_chunks::<8>().0.contains(&[0u8; 8])
     });
     if passed {
         super::cases::record(

@@ -1,12 +1,13 @@
-//! MODE SELECT of the mode pages whose changeable bits the Caching-page test does not reach: Control
-//! (SPC-3 7.4.6), Informational Exceptions Control (SPC-3 7.4.11, SBC-3 6.5.6) and Read-Write Error
-//! Recovery (SBC-3 6.5.8). For each page the changeable mask is read with PC 01b (SPC-3 6.8, 7.4). The
-//! first changeable bit of the page is flipped, MODE SELECT (10) sends it (GOOD, SPC-3 6.8), MODE SENSE
-//! reads it back, and the page is restored. The first bit that is not changeable is flipped and sent: it
-//! is refused with INVALID FIELD IN PARAMETER LIST (5/26/00, SPC-3 6.8) and changes nothing. A page with
-//! no changeable bit in its body gets no case, and the page's values are written back at the end.
+//! MODE SELECT of the mode pages whose changeable bits the Caching-page test does not reach: Disconnect-Reconnect
+//! (SPC-3 7.4.8), Control (SPC-3 7.4.6), Informational Exceptions Control (SPC-3 7.4.11, SBC-3 6.5.6),
+//! Read-Write Error Recovery (SBC-3 6.5.8) and Verify Error Recovery (SBC-3 6.5.9). For each page the changeable
+//! mask is read with PC 01b (SPC-3 6.8, 7.4). The first changeable bit of the page is flipped, MODE SELECT (10)
+//! sends it (GOOD, SPC-3 6.8), MODE SENSE reads it back, and the page is restored. The first bit that is not
+//! changeable is flipped and sent: it is refused with INVALID FIELD IN PARAMETER LIST (5/26/00, SPC-3 6.8) and
+//! changes nothing. A page with no changeable bit in its body gets no case, and the page's values are written
+//! back at the end.
 
-use super::cases::{Want, expect, record};
+use super::cases::{Want, expect, record, record_info};
 use super::disk::{SECTION, label};
 use super::mode_page_cases::{mode_page_of, mode_sense_10};
 use super::port::Port;
@@ -15,7 +16,8 @@ use crate::Result;
 use crate::compliance::Case;
 
 /// Page code, the clause of the page, and what it is called in the report.
-const PAGES: [(u8, &str, &str); 4] = [
+const PAGES: [(u8, &str, &str); 5] = [
+    (0x02, "SPC-3 7.4.8", "Disconnect-Reconnect"),
     (0x0a, "SPC-3 7.4.6", "Control"),
     (
         0x1c,
@@ -48,13 +50,17 @@ fn select(s: &mut Port, page: &[u8]) -> Result<Outcome> {
 
 /// The current page, or None when the device does not have it.
 fn current(s: &mut Port, page: u8) -> Option<Vec<u8>> {
-    let o = mode_sense_10(s, 0, page, 0, true).ok().filter(|o| o.status == 0)?;
+    let o = mode_sense_10(s, 0, page, 0, true)
+        .ok()
+        .filter(|o| o.status == 0)?;
     mode_page_of(&o.data, true).map(|p| p.to_vec())
 }
 
 /// The changeable mask of a page: PC 01b, one bit per changeable bit of the page.
 fn changeable(s: &mut Port, page: u8) -> Option<Vec<u8>> {
-    let o = mode_sense_10(s, 1, page, 0, true).ok().filter(|o| o.status == 0)?;
+    let o = mode_sense_10(s, 1, page, 0, true)
+        .ok()
+        .filter(|o| o.status == 0)?;
     mode_page_of(&o.data, true).map(|p| p.to_vec())
 }
 
@@ -119,6 +125,12 @@ fn combinations(s: &mut Port, name: &str, page_code: u8, original: &[u8], cases:
 pub(super) fn run(s: &mut Port, name: &str, cases: &mut Vec<Case>) {
     for (page, clause, title) in PAGES {
         let (Some(original), Some(mask)) = (current(s, page), changeable(s, page)) else {
+            record_info(
+                cases,
+                SECTION,
+                label(name, &format!("{clause} {title} page not implemented")),
+                format!("page {page:02x}h not returned: no MODE SELECT case"),
+            );
             continue;
         };
         let at = |what: &str| label(name, &format!("{clause} {title} {what}"));

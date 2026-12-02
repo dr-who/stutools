@@ -75,6 +75,8 @@ pub(super) fn run(
     });
     if let Some(o) = o.as_ref().filter(|o| desc_ok && o.status == 0) {
         sense_length(s, name, "SPC-6 4.4.2", "descriptor", 1, o, cases);
+        let d = &o.data[..o.received.min(o.data.len())];
+        super::sense_descriptors::record_layout(cases, name, d);
     }
     if o.as_ref().is_some_and(|o| o.status == 0) {
         record(

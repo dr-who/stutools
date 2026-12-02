@@ -58,6 +58,11 @@ pub struct Config {
     /// `--compliance`: test every `--iscsi` and `--nvme` target, and every `-f /dev/...` disk, against
     /// the standards and score it.
     pub compliance: bool,
+    /// `--destructive`: allow the destructive compliance cases (FORMAT UNIT, SBC-3 5.3) on the designated test LUN.
+    pub destructive: bool,
+    /// `--power-cycle CMD`: a shell command that power-cycles the designated test target (the lab runs
+    /// `systemctl restart target`). With it, the APTPL and power-loss cases of SPC-3 5.6.4.1 run on the designated LUN.
+    pub power_cycle: Option<String>,
     /// `--hold TYPE`: register a reservation key on the iSCSI path and take a reservation of TYPE (1, 3, 5, 6, 7
     /// or 8), then serve stdin commands (status, release, quit) until the process is ended.
     pub hold: Option<u8>,
@@ -175,6 +180,8 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
         chap_secret_b_file: None,
         fault_lba: None,
         compliance: false,
+        destructive: false,
+        power_cycle: None,
         hold: None,
         hold_probe: false,
         verbose: false,
@@ -221,6 +228,15 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
             }
             "--compliance" => {
                 c.compliance = true;
+                continue;
+            }
+            "--destructive" => {
+                c.destructive = true;
+                continue;
+            }
+            "--power-cycle" => {
+                let v = it.next().ok_or("--power-cycle needs a shell command")?;
+                c.power_cycle = Some(v.to_string());
                 continue;
             }
             "--hold" => {

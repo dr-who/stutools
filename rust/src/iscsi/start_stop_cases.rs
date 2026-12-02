@@ -6,7 +6,8 @@
 //! polled for up to 60 s). The run always ends with START, IMMED 0, so the medium is ready for what
 //! follows. Microsoft also requires that the target port groups do not change (no path failover);
 //! that is judged in the `windows` section. A START STOP UNIT refused as unsupported ends the cases.
-//! On a spinning disk the STOPs spin it down, so this runs last.
+//! On a spinning disk the STOPs spin it down, so this runs last. SBC-3 5.25 (POWER CONDITION 1h ignores START) is
+//! the last case; the clause is in the SBC-3 text (INCITS 514-2014).
 
 use super::block_io::cdb10;
 use super::cases::{REFUSED, Want, describe, expect, record, record_should};
@@ -117,6 +118,32 @@ pub(super) fn run(s: &mut Port, name: &str, tpgs: u8, block_len: u32, cases: &mu
         &[Want::Good],
         s.command(&cdb10(0x28, 0, 0, 1), block_len, None),
     );
+    // SBC-3 5.25: "If the POWER CONDITION field is supported and is set to a value other than 0h, then the device
+    // server shall ignore the START bit and the LOEJ bit." POWER CONDITION 1h (ACTIVE) with START 0 must leave the
+    // logical unit ready. A device that does not support the field refuses it as an invalid field (5/24/00).
+    let active_ignores_stop = [0x1b, 0, 0, 0, 0x10, 0];
+    let power = expect(
+        cases,
+        SECTION,
+        label(
+            name,
+            "SBC-3 5.25 POWER CONDITION 1h (ACTIVE) with START 0 (START ignored)",
+        ),
+        &[Want::Good, Want::Asc(0x5, 0x24)],
+        s.command(&active_ignores_stop, 0, None),
+    );
+    if matches!(power.1, Some(ref o) if o.status == 0) {
+        expect(
+            cases,
+            SECTION,
+            label(
+                name,
+                "SBC-3 5.25 TEST UNIT READY after POWER CONDITION 1h with START 0 is GOOD (not stopped)",
+            ),
+            &[Want::Good],
+            test_unit_ready(s),
+        );
+    }
     if let Some(before) = groups {
         let after = scsi::port_groups(s).ok();
         record_should(

@@ -173,6 +173,17 @@ pub(super) fn run(
         // The holder has just unregistered: nothing reserved, A need not be registered.
         t.settle(&mut a, &mut b, &mut c, None, false);
         t.clearing(&mut a, &mut b, &mut c);
+        if caps.crh {
+            t.spc2_exceptions(&mut a, &mut b, &mut c);
+        }
+        t.register_and_move(
+            &mut a,
+            &mut b,
+            &mut c,
+            initiator,
+            other,
+            third.unwrap_or(other),
+        );
         let _ = a.logout();
     }
     findings.cluster = Some(t.cluster);

@@ -267,7 +267,22 @@ fn judge(step: &Step, o: &Outcome, disk: &Disk) -> (String, bool) {
             Some(p) == disk.mode_page(page, 0)
                 || p.len() > 1 && p[0] & 0x3f == page && disk.mode_page(page, 0).is_none()
         }),
-        Check::ReportLuns => data.get(8..16) == Some(&[0u8; 8]),
+        // SPC-3 6.21 does not order the list, so a truncated answer is judged by its shape: the declared length
+        // covers the bytes returned, and no 8-byte LUN entry repeats.
+        Check::ReportLuns => {
+            let declared = be32(data, 0) as usize;
+            let entries: Vec<&[u8; 8]> = data
+                .get(8..)
+                .unwrap_or(&[])
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .collect();
+            let mut distinct = entries.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            declared + 8 >= data.len() && distinct.len() == entries.len()
+        }
         other => match reference(other, disk) {
             Some(r) => {
                 let n = data.len().min(r.len());
