@@ -587,16 +587,101 @@ pub(super) fn check_mutual(
     Ok(name.to_string())
 }
 
+/// The ways a TCP connect to a portal can fail. Every failure is put in one of these, so the same error always
+/// reads the same way, whichever portal or command reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectFailure {
+    /// The host sent a reset: nothing is listening on the port (a firewall can also send a reset).
+    PortNotOpen,
+    /// No answer before the timeout: the host is down, or the packets are dropped. The error does not say which.
+    PortNotResponding,
+    /// EHOSTUNREACH: no route from this machine, or an ICMP unreachable came back on the path. The error does not
+    /// say which.
+    HostUnreachable,
+    /// This host has no route to the network the address is on.
+    NetworkUnreachable,
+    /// A local firewall or security policy refuses the connection.
+    NotPermitted,
+    /// No local address or port could be used for the connection.
+    AddressUnavailable,
+    /// The connection was reset or aborted during setup.
+    ResetDuringConnect,
+    /// Anything else: the OS error text is the only description.
+    Other,
+}
+
+impl ConnectFailure {
+    pub(super) fn of(e: &std::io::Error) -> Self {
+        use std::io::ErrorKind as K;
+        match e.kind() {
+            K::ConnectionRefused => Self::PortNotOpen,
+            K::TimedOut => Self::PortNotResponding,
+            K::HostUnreachable => Self::HostUnreachable,
+            K::NetworkUnreachable => Self::NetworkUnreachable,
+            K::PermissionDenied => Self::NotPermitted,
+            K::AddrNotAvailable => Self::AddressUnavailable,
+            K::ConnectionReset | K::ConnectionAborted => Self::ResetDuringConnect,
+            _ => Self::Other,
+        }
+    }
+
+    /// What the failure means, in the words of the OS error it came from. The OS error text itself is printed
+    /// with it, as iSCSI initiators such as iscsiadm print the connect error.
+    pub(super) fn hint(self) -> &'static str {
+        match self {
+            Self::PortNotOpen => "the host sent a reset: nothing is listening on that port",
+            Self::PortNotResponding => {
+                "no answer before the timeout: the host is down or the packets are dropped"
+            }
+            Self::HostUnreachable => {
+                "no route from this machine, or an ICMP unreachable from a host or firewall on the path"
+            }
+            Self::NetworkUnreachable => "this machine has no route to the network of the address",
+            Self::NotPermitted => "a local firewall rule or security policy refused the connection",
+            Self::AddressUnavailable => "no local address or port was available for the connection",
+            Self::ResetDuringConnect => "the connection was reset during setup",
+            Self::Other => "see the OS error",
+        }
+    }
+}
+
+/// The message for a portal whose every address failed, worded as iscsiadm words it: "cannot make connection to
+/// ADDRESS", then each address with the OS error and what that error means.
+fn describe_failure(address: &str, failures: &[(std::net::SocketAddr, std::io::Error)]) -> String {
+    let parts: Vec<String> = failures
+        .iter()
+        .map(|(a, e)| format!("{a}: {e} ({})", ConnectFailure::of(e).hint()))
+        .collect();
+    format!("cannot make connection to {address}: {}", parts.join("; "))
+}
+
 /// Opens the TCP connection to a portal, with the session timeouts set.
 pub(super) fn connect_stream(portal: &str) -> Result<TcpStream> {
     let address = with_port(portal);
-    let addr = address
+    let addrs: Vec<std::net::SocketAddr> = address
         .to_socket_addrs()
-        .map_err(|e| format!("resolving {address}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no address for {address}"))?;
-    let stream = TcpStream::connect_timeout(&addr, TIMEOUT)
-        .map_err(|e| format!("connecting to {address}: {e}"))?;
+        .map_err(|e| format!("cannot make connection to {address}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "cannot make connection to {address}: the name has no IP address"
+        ));
+    }
+    // Every address the name gives is tried in turn, as a host with two addresses may answer on only one.
+    let mut failures = Vec::new();
+    let mut connected = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, TIMEOUT) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => failures.push((*addr, e)),
+        }
+    }
+    let Some(stream) = connected else {
+        return Err(describe_failure(&address, &failures));
+    };
     stream
         .set_read_timeout(Some(TIMEOUT))
         .map_err(|e| e.to_string())?;
@@ -609,6 +694,50 @@ pub(super) fn connect_stream(portal: &str) -> Result<TcpStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_connect_error_is_one_named_failure() {
+        use std::io::{Error, ErrorKind};
+        let cases = [
+            (Error::from_raw_os_error(111), ConnectFailure::PortNotOpen),
+            (
+                Error::from(ErrorKind::TimedOut),
+                ConnectFailure::PortNotResponding,
+            ),
+            (
+                Error::from_raw_os_error(113),
+                ConnectFailure::HostUnreachable,
+            ),
+            (
+                Error::from_raw_os_error(101),
+                ConnectFailure::NetworkUnreachable,
+            ),
+            (
+                Error::from(ErrorKind::PermissionDenied),
+                ConnectFailure::NotPermitted,
+            ),
+            (
+                Error::from_raw_os_error(99),
+                ConnectFailure::AddressUnavailable,
+            ),
+            (
+                Error::from(ErrorKind::ConnectionReset),
+                ConnectFailure::ResetDuringConnect,
+            ),
+            (Error::from(ErrorKind::Other), ConnectFailure::Other),
+        ];
+        for (e, want) in cases {
+            assert_eq!(ConnectFailure::of(&e), want, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_closed_port_on_loopback_is_port_not_open() {
+        // Nothing listens on port 1 of loopback, so the host answers with a reset.
+        let e = connect_stream("127.0.0.1:1").expect_err("connect must fail");
+        assert!(e.to_string().contains("Connection refused"), "{e}");
+        assert!(e.to_string().contains("127.0.0.1:1"), "{e}");
+    }
 
     #[test]
     fn reasons_are_taken_from_the_brackets() {

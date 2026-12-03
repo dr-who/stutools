@@ -78,7 +78,7 @@ Coverage on LIO: SBC-3 38 of 229, SPC-3 30 of 301. About 2,200 shall statements 
 
 ## Findings from this session (not yet LIO deviations)
 
-- CTL: deviations 3 (LOGICAL UNIT RESET has no response) and 4 (UNMAP accepted with LBPU 0, then GET LBA STATUS gets no answer and the target wedges with overlapped-command answers). Listed in rust/iscsi/CTL-DEVIATIONS.md. CTL results after the UNMAP section are not reliable until 4 is isolated.
+- CTL: deviations 3 (LOGICAL UNIT RESET has no response) and 4 (GET LBA STATUS gets no answer and the target then wedges with overlapped-command answers). Deviation 4 is isolated: GET LBA STATUS alone hangs a fresh guest (sg3_utils and spit), UNMAP alone does not. Listed in rust/iscsi/CTL-DEVIATIONS.md. Still open: whether CTL advertises GET LBA STATUS, so the CTL runs need rerunning with that section skipped or the guest fixed before the later CTL results are trusted.
 - LIO spit-pr-ram drops the connection, instead of answering, for QUERY TASK, QUERY TASK SET and QUERY ASYNCHRONOUS EVENT when iSCSIProtocolLevel is below 2 (tmf section; three runs). tgt and gotgt answer function rejected (255). Needs the RFC 7143 11.6.1 and RFC 7144 6.3 text to decide whether it is a deviation.
 - tgt spit-tgt-64k-lun1 answers PREVENT ALLOW MEDIUM REMOVAL 10b and 11b GOOD on a fixed disk (SPC-3 table 118 note). 2 FAIL in the run of 2026-11-25.
 - CTL VM (spit-ctl, 10.80.0.2): restarted 2026-11-25 (it had stopped answering, with tasks stuck after a LUN reset). See rust/iscsi/CTL-DEVIATIONS.md.

@@ -21,11 +21,20 @@ host route was checked (a stale ARP entry; the guest itself was not restarted).
   performs the requested task management function and sends a task management response back to the initiator." CTL drops
   the connection instead. Reproduced in two runs on the fresh guest (2026-11-25; the tmf section). This is a deviation.
 
-- **4. UNMAP is accepted with GOOD while VPD B2h advertises no unmap (LBPU 0), and then GET LBA STATUS gets no answer.**
-  In the fresh run, "UNMAP one block" returned GOOD (the case expects 5/20/00 for a device with no UNMAP), GET LBA STATUS
-  (16) timed out (no response: EAGAIN on the socket), and every command after it returned 5/4e/00 (OVERLAPPED COMMANDS
-  ATTEMPTED). The same wedge appears in the first run (146 overlapped answers) and the rerun. Not yet isolated: whether
-  the UNMAP or the GET LBA STATUS is the cause. Until then the pr, tmf and later CTL results of these runs are not reliable.
+- **4. GET LBA STATUS gets no answer, and the target then stops answering every command.** Isolated on 2026-12-02 with
+  sg3_utils on a fresh guest; it reproduces without UNMAP. Whether CTL advertises GET LBA STATUS in REPORT SUPPORTED
+  OPERATION CODES was not checked, so a hang on a command the target says it does not support is not ruled out yet:
+  - Fresh guest, GET LBA STATUS (sg_get_lba_status --lba=0) alone: no answer. The process sat in uninterruptible sleep
+    until the guest was restarted, and the session would not log out.
+  - Fresh guest, UNMAP of one block (sg_unmap --lba=0 --num=1) alone: GOOD, and INQUIRY answers afterwards. UNMAP does not
+    wedge the target by itself, although it is still accepted with GOOD while LBPU is 0 (a separate question).
+  - The earlier spit run showed the same sequence: UNMAP GOOD, then GET LBA STATUS no answer, then every later command
+    5/4e/00 (OVERLAPPED COMMANDS ATTEMPTED). The earlier wedge is therefore GET LBA STATUS, not UNMAP.
+  - Two independent initiators (spit and sg3_utils) hang on the same command on the same guest.
+  Not yet known: why CTL does not answer (the guest source is not on this machine), and whether the hang depends on the
+  LBA or allocation length. The PR, tmf and later CTL results of the earlier runs are therefore not reliable until the
+  guest is rerun with GET LBA STATUS skipped or fixed.
+  Lab note: the guest was restarted twice on 2026-12-02 to clear the hang. It runs in the spit-ctl namespace, as before.
 
 ## Reproduced, not yet a numbered deviation
 
