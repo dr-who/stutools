@@ -183,3 +183,21 @@ Candidates, the clause not yet checked against the text:
   LBA 2048 to 2175) answers both READ (10) and WRITE (10) of LBA 2048 with CHECK CONDITION 2/08/00 (LOGICAL UNIT
   COMMUNICATION FAILURE). The tgt LUN on the same device answers 3/11/00. Reproduced in two runs (2026-11-25, target
   spit-wce-fault, `--fault-lba 2048`). Test: `rust/src/iscsi/media_fault_cases.rs`.
+
+## Found by the VAAI and 32-byte command cases (spit-pr-ram, 2026-12-04)
+
+- **26. WRITE SAME (32) is processed on a logical unit without type 2 protection.** SBC-3 4.22.2.2: "If type 0 protection
+  is enabled, then the following medium access commands are invalid and shall be terminated by the device server with
+  CHECK CONDITION status with the sense key set to ILLEGAL REQUEST and the additional sense code set to INVALID COMMAND
+  OPERATION CODE: ... e) WRITE SAME (32)." SBC-3 5.45 also says the device server "shall process a WRITE SAME (32)
+  command only if type 2 protection is enabled". spit-pr-ram has PROTECT 0 (type 0), lists WRITE SAME (32) in REPORT
+  SUPPORTED OPERATION CODES, and answers it GOOD. Reproduced in three runs (2026-12-04). Test: the "SBC-3 5.45 WRITE SAME
+  (32)" row of the `sbc` section (`rust/src/iscsi/command_probes.rs`); the `vaai` verdict reports it as implemented but
+  wrong.
+
+  The rest of LIO's offload set is correct on spit-pr-ram: COMPARE AND WRITE, WRITE SAME (10) and (16) over a range and
+  their error rules (NDOB without UNMAP, ANCHOR without UNMAP, zero blocks with WSNZ 1, a range past the last LBA), and
+  EXTENDED COPY (LID1) with an E4h target descriptor: a four-block copy, a zero-block segment, reserved target (F0h) and
+  segment (BFh) types, an unreachable copy target (COPY ABORTED 0Dh/02h), a list cut short (1Ah/00h), and one descriptor
+  over each limit (26h/06h, 26h/08h). UNMAP, GET LBA STATUS and the ODX token commands are not implemented and are refused
+  cleanly. WRITE SAME (16) with UNMAP is deviation 12.

@@ -54,3 +54,17 @@ deviation confirmed against the spec text, or a candidate still to check.
 - **No ALUA on tgt:** INQUIRY reports TPGS 00b, so the ALUA cases (unavailable, standby, transitions) have no
   states to test. Not a failure: tgt does not implement asymmetric access.
 - **No CHAP section:** the run had no CHAP credentials, so the CHAP cases were not run on tgt.
+
+## Found by the VAAI cases (2026-12-04, spit-tgt-64k/1 and spit-tgt-512/1, with CHAP)
+
+- **WRITE SAME (16) with NDOB 1 and UNMAP 0 answers MEDIUM ERROR.** SBC-3 5.44 table 122: for NDOB 1 and UNMAP 0 "the
+  device server shall terminate the command with CHECK CONDITION status with the sense key set to ILLEGAL REQUEST and the
+  additional sense code set to INVALID FIELD IN CDB" (5/24/00). tgt answers CHECK CONDITION 3/11/00 (UNRECOVERED READ
+  ERROR) on both the 64 KiB-block and the 512-byte-block LUN, as if it read the data buffer NDOB says is not sent. Test:
+  `rust/src/iscsi/vaai.rs`, "SBC-3 5.44 table 122 WRITE SAME (16) with NDOB 1 and UNMAP 0 refused".
+- **UNMAP listed but refused.** REPORT SUPPORTED OPERATION CODES lists UNMAP (SPC-3 6.23.1: the list is of the commands
+  the logical unit supports), VPD B2h says LBPU 0, and UNMAP is refused with 5/20/00. The `unmap` section passes it
+  (LBPU 0 implies the refusal); the `vaai` verdict reports the disagreement as "advertised but refused".
+- The rest: WRITE SAME (10) and (16) over a range are correct; GET LBA STATUS (16) is correct; EXTENDED COPY, WRITE SAME
+  (32) and the ODX token commands are not implemented and are refused cleanly; COMPARE AND WRITE is the advertised but
+  refused case above.
