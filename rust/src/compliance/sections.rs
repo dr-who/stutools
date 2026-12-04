@@ -23,7 +23,7 @@ const fn s(name: &'static str, part: Part, standard: &'static str, tests: &'stat
     }
 }
 
-pub const SECTIONS: [Section; 27] = [
+pub const SECTIONS: [Section; 28] = [
     s(
         "login",
         Part::Iscsi,
@@ -107,6 +107,12 @@ pub const SECTIONS: [Section; 27] = [
         Part::Sbc,
         "SBC-5 4.28, SPC-6 6.25: ROD token copy (Windows ODX)",
         "Offloaded copy the way Windows ODX does it: POPULATE TOKEN, RECEIVE ROD TOKEN INFORMATION and WRITE USING TOKEN between blocks of the device, or a clean refusal.",
+    ),
+    s(
+        "vaai",
+        Part::Sbc,
+        "SBC-3 5.43-5.45, SPC-3 6.3: WRITE SAME and EXTENDED COPY (VMware VAAI)",
+        "Block Zero and Full Copy the way VMware ESXi uses them: WRITE SAME over a range and its error rules, and EXTENDED COPY between blocks of the device with its error rules. Ends with one verdict per offloaded operation: not implemented, implemented and correct, or implemented but wrong.",
     ),
     s(
         "pr",

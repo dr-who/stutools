@@ -113,6 +113,7 @@ mod transfer_checks;
 mod unavailable_cases;
 mod unit_state_cases;
 mod unlisted_lun;
+mod vaai;
 mod verify_cases;
 mod version_descriptors;
 mod vpd_framing;

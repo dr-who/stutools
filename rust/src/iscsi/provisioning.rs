@@ -205,46 +205,6 @@ pub(super) fn run(
         seen.answer("UNMAP", SECTION, &a);
     }
 
-    // SBC-5 5.6: GET LBA STATUS (16) for the test block: the first descriptor starts at the LBA asked
-    // for. A fully provisioned logical unit (LBPME 0) may support it too (SBC-5 4.7.1), and then every
-    // LBA it reports is mapped (4.7.2), or it refuses it cleanly.
-    let alloc = 64u32.to_be_bytes();
-    let mut cdb = [0u8; 16];
-    cdb[0] = 0x9e;
-    cdb[1] = 0x12;
-    cdb[2..10].copy_from_slice(&(target).to_be_bytes());
-    cdb[10..14].copy_from_slice(&alloc);
-    // SBC-5 table 48: GET LBA STATUS (16) is optional (O), at any LBPME, so a clean refusal is correct too.
-    let mut wants = vec![Want::Good];
-    wants.extend_from_slice(&REFUSED_SA);
-    let answer = expect(
-        cases,
-        SECTION,
-        label("GET LBA STATUS (16)"),
-        &wants,
-        s.command(&cdb, 64, None),
-    );
-    seen.answer("GET LBA STATUS (16)", SECTION, &answer);
-    if let Some(o) = answer.1.filter(|o| o.status == 0) {
-        // SBC-5 table 50, 52: the parameter data length is 4 plus a multiple of 16; the first descriptor's
-        // LBA is the one asked for, and the provisioning status is 0h, 1h, 2h or 3h.
-        let n = be32(&o.data, 0);
-        let lba = be64(&o.data, 8);
-        let status = o.data.get(20).copied().unwrap_or(0xff) & 0x0f;
-        let most = if lbpme { 3 } else { 0 };
-        record(
-            cases,
-            SECTION,
-            label("GET LBA STATUS (16) descriptor"),
-            format!("starts at {target}, status 0h to {most}h"),
-            format!(
-                "length {n}, starts at {lba}, status {status:x}h, {} blocks",
-                be32(&o.data, 16)
-            ),
-            n >= 20 && (n - 4).is_multiple_of(16) && lba == target && status <= most,
-        );
-    }
-
     // SBC-5 5.53 and table 149: WRITE SAME (16) with UNMAP works when LBPWS is set. Without LBPWS the
     // device does not support that use (SBC-5 6.6.9), and SBC-5 names no sense code for it: an
     // unsupported value in a CDB field is INVALID FIELD IN CDB by SPC-6's general rule, so a different
@@ -308,5 +268,59 @@ pub(super) fn run(
         trim: lbpme && lbpu && unmapped,
         clean: super::cases::no_failures(&cases[first..]),
         ran: true,
+    }
+}
+
+/// GET LBA STATUS (16) of the provisioning test block. It runs after every other case of the LUN: a device
+/// that never answers it (CTL deviation 4) stops answering everything after it, so nothing else is sent once it
+/// has been. Its verdict is recorded in the `unmap` section, as before.
+pub(super) fn get_lba_status(
+    s: &mut Port,
+    name: &str,
+    disk: &Disk,
+    cases: &mut Vec<Case>,
+    seen: &mut Seen,
+) {
+    let label = |what: &str| format!("{name} {what}");
+    let lbpme = disk.lbpme();
+    let target = disk.last_lba.saturating_sub(1);
+    // SBC-5 5.6: GET LBA STATUS (16) for the test block: the first descriptor starts at the LBA asked
+    // for. A fully provisioned logical unit (LBPME 0) may support it too (SBC-5 4.7.1), and then every
+    // LBA it reports is mapped (4.7.2), or it refuses it cleanly.
+    let alloc = 64u32.to_be_bytes();
+    let mut cdb = [0u8; 16];
+    cdb[0] = 0x9e;
+    cdb[1] = 0x12;
+    cdb[2..10].copy_from_slice(&(target).to_be_bytes());
+    cdb[10..14].copy_from_slice(&alloc);
+    // SBC-5 table 48: GET LBA STATUS (16) is optional (O), at any LBPME, so a clean refusal is correct too.
+    let mut wants = vec![Want::Good];
+    wants.extend_from_slice(&REFUSED_SA);
+    let answer = expect(
+        cases,
+        SECTION,
+        label("GET LBA STATUS (16)"),
+        &wants,
+        s.command(&cdb, 64, None),
+    );
+    seen.answer("GET LBA STATUS (16)", SECTION, &answer);
+    if let Some(o) = answer.1.filter(|o| o.status == 0) {
+        // SBC-5 table 50, 52: the parameter data length is 4 plus a multiple of 16; the first descriptor's
+        // LBA is the one asked for, and the provisioning status is 0h, 1h, 2h or 3h.
+        let n = be32(&o.data, 0);
+        let lba = be64(&o.data, 8);
+        let status = o.data.get(20).copied().unwrap_or(0xff) & 0x0f;
+        let most = if lbpme { 3 } else { 0 };
+        record(
+            cases,
+            SECTION,
+            label("GET LBA STATUS (16) descriptor"),
+            format!("starts at {target}, status 0h to {most}h"),
+            format!(
+                "length {n}, starts at {lba}, status {status:x}h, {} blocks",
+                be32(&o.data, 16)
+            ),
+            n >= 20 && (n - 4).is_multiple_of(16) && lba == target && status <= most,
+        );
     }
 }

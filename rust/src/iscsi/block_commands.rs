@@ -141,6 +141,12 @@ pub(super) fn run(
             }
             (None, _) => probe(s, row, &block, disk),
         };
+        // What this section found is kept for the later sections (the `vaai` verdicts), as `Seen` is for.
+        if let Some(p) = &found
+            && seen.probe(row.name).is_none()
+        {
+            seen.note(row.name, p.section, p.supported, p.passed, p.actual.clone());
+        }
         // A probe that cost the connection is that row's failure only: the rest run on a new session.
         if found
             .as_ref()

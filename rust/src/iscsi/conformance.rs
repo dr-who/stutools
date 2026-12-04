@@ -21,12 +21,12 @@ use super::{
     operating_parameters_cases, optional_commands, power_cycle_cases, pr_command_set,
     pr_empty_state, pr_ports, pr_single_nexus, prevent_removal_cases, provisioning,
     report_luns_cases, reservations, six_byte_io, spc_commands, spc2_reservations, standby_cases,
-    start_stop_cases, task_management, unavailable_cases, unlisted_lun, verify_cases, vpd_framing,
-    windows, windows_device_rules, xcopy_cases,
+    start_stop_cases, task_management, unavailable_cases, unlisted_lun, vaai, verify_cases,
+    vpd_framing, windows, windows_device_rules, xcopy_cases,
 };
 use crate::compliance::{Case, ScsiLevel};
 
-const SECTIONS: [&str; 13] = [
+const SECTIONS: [&str; 14] = [
     "spc",
     "disk",
     "io",
@@ -34,6 +34,7 @@ const SECTIONS: [&str; 13] = [
     "unmap",
     "ats",
     "odx",
+    "vaai",
     "mpio",
     "pr",
     "tmf",
@@ -173,7 +174,13 @@ pub(super) fn run(
         coherence::run(t.path, initiator, second, t.creds, &name, cases);
         data_path::run(t.path, initiator, second, t.creds, &name, &disk, cases);
         let thin = provisioning::run(&mut s, &name, &disk, cases, &mut seen);
+        let first = cases.len();
         compare_and_write::run(&mut s, &name, &disk, cases, &mut seen);
+        // The depth cases of `ats` (offsets, lengths, limits) judge COMPARE AND WRITE too.
+        if seen.probe("COMPARE AND WRITE").is_some() {
+            let clean = no_failures(&cases[first..]);
+            seen.note("COMPARE AND WRITE", "ats", false, clean, "see ats");
+        }
         if seen
             .probe("COMPARE AND WRITE")
             .is_some_and(|p| p.supported && p.passed)
@@ -183,6 +190,7 @@ pub(super) fn run(
         let first = cases.len();
         let odx = odx::run(&mut s, &name, &disk, cases, &mut seen);
         let odx_clean = no_failures(&cases[first..]);
+        vaai::run(&mut s, &name, &disk, cases, &mut seen);
         // Every portal of this LUN, standby ones too: the transition probe needs the portal of the group that moves.
         let lun_paths: Vec<&Path> = targets
             .iter()
@@ -251,7 +259,6 @@ pub(super) fn run(
                 cases,
             );
         }
-        feature_sets::run(&name, &disk, &seen, cases);
         let mode_sense_6 = seen
             .probe("MODE SENSE (6)")
             .is_some_and(|p| p.supported && p.passed);
@@ -310,6 +317,15 @@ pub(super) fn run(
                 );
             }
         }
+        // GET LBA STATUS after every other command of the LUN: a device that never answers it (CTL deviation 4)
+        // answers nothing after it. The summaries that read its result follow it.
+        if let Ok(mut s) = open(t.path, initiator, t.creds, login::random_isid()) {
+            let _ = unit_attentions(&mut s);
+            provisioning::get_lba_status(&mut s, &name, &disk, cases, &mut seen);
+            let _ = s.logout();
+        }
+        feature_sets::run(&name, &disk, &seen, cases);
+        vaai::verdicts(&name, &disk, &seen, cases);
         // SPC-3 5.6.4.1 and SBC-3 4.15.9: last, because the restart drops every session of the target.
         if let Some(cmd) = power_cycle.filter(|_| designated) {
             power_cycle_cases::run(t.path, initiator, t.creds, &name, cmd, cases);
