@@ -31,6 +31,8 @@ pub(super) struct Findings {
 
 /// Runs every reservation case on one LUN. Port A logs in as `initiator`; B and C as `second` when
 /// given, so they are another initiator as a second cluster node is, else as `initiator` too.
+/// `move_listed` is whether REPORT SUPPORTED OPERATION CODES lists REGISTER AND MOVE.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     path: &Path,
     initiator: &str,
@@ -38,6 +40,7 @@ pub(super) fn run(
     third: Option<&str>,
     creds: Creds,
     name: &str,
+    move_listed: Option<bool>,
     cases: &mut Vec<Case>,
 ) -> Findings {
     let mut findings = Findings {
@@ -120,6 +123,7 @@ pub(super) fn run(
         },
         separate: false,
         local: path.is_local(),
+        move_listed,
     };
     findings.capabilities = t.capabilities(&mut a);
     let caps = findings.capabilities.unwrap_or_default();

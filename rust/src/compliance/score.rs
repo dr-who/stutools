@@ -1,6 +1,6 @@
 //! The score of a `--compliance` run: per section and in total, how many cases passed, warned
-//! (a "should" missed), failed (a "shall" missed) or only informed, and the share that passed of
-//! those that count. Informational cases are not scored.
+//! (a "should" missed), failed (a "shall" missed) or only informed, and the score: 100 % less the
+//! share of the scored cases that failed. Informational cases are not scored.
 
 use super::case::{Case, Verdict};
 use super::sections::{SECTIONS, Section};
@@ -33,18 +33,15 @@ impl Tally {
         self.passed + self.warned + self.failed
     }
 
-    /// Passed cases over all cases in the section, in percent: pass / total * 100. A section with no
-    /// passes scores 0, and so does an empty one.
+    /// The score in percent: 100 less the failed share of the scored cases, 100 - failed / scored *
+    /// 100. Informational cases are neither a pass nor a miss, so they count on neither side, and a
+    /// warning (a "should" missed) is not a failure. Nothing passed is never 100 %: a section with no
+    /// passes, or with nothing scored, scores 0.
     pub fn percent(&self) -> f64 {
-        match self.total() {
-            0 => 0.0,
-            n => self.passed as f64 / n as f64 * 100.0,
+        match self.scored() {
+            _ if self.passed == 0 => 0.0,
+            n => 100.0 - self.failed as f64 / n as f64 * 100.0,
         }
-    }
-
-    /// Every case counted: passed, warned, failed and informational.
-    pub fn total(&self) -> usize {
-        self.passed + self.warned + self.failed + self.info
     }
 }
 
@@ -74,7 +71,7 @@ mod tests {
         let t = Tally::of(cases.iter());
         assert_eq!((t.passed, t.warned, t.failed, t.info), (1, 1, 0, 1));
         assert_eq!(t.scored(), 2);
-        assert!((t.percent() - 100.0 / 3.0).abs() < 1e-9);
+        assert_eq!(t.percent(), 100.0);
         assert_eq!(by_section(&cases)[0].0.name, "pr");
     }
 
@@ -86,11 +83,43 @@ mod tests {
             ..Tally::default()
         };
         assert_eq!(only_info.percent(), 0.0);
+        let only_warned = Tally {
+            warned: 2,
+            ..Tally::default()
+        };
+        assert_eq!(only_warned.percent(), 0.0);
         let half = Tally {
             passed: 1,
             failed: 1,
             ..Tally::default()
         };
         assert_eq!(half.percent(), 50.0);
+    }
+
+    #[test]
+    fn information_does_not_lower_the_score() {
+        // The Exaba sbc line: 31 passed and 99 informational is 100 %, not 23.8 %.
+        let sbc = Tally {
+            passed: 31,
+            info: 99,
+            ..Tally::default()
+        };
+        assert_eq!(sbc.percent(), 100.0);
+        // Its vaai line: 5 passed, 1 failed and 10 informational is 83.3 %, not 31.2 %.
+        let vaai = Tally {
+            passed: 5,
+            failed: 1,
+            info: 10,
+            ..Tally::default()
+        };
+        assert_eq!(format!("{:.1}", vaai.percent()), "83.3");
+        // And its total: 16 of 719 scored cases failed.
+        let total = Tally {
+            passed: 701,
+            warned: 2,
+            failed: 16,
+            info: 151,
+        };
+        assert_eq!(format!("{:.1}", total.percent()), "97.8");
     }
 }

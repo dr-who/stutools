@@ -337,7 +337,7 @@ fn repeated_key(path: &Path, initiator: &str, _creds: Creds, name: &str, cases: 
             record(
                 cases,
                 SECTION,
-                format!("{name} a key offered twice refused"),
+                format!("{name} RFC 7143 6.3 a key offered twice refused"),
                 "refused",
                 e,
                 false,
@@ -368,7 +368,7 @@ fn repeated_key(path: &Path, initiator: &str, _creds: Creds, name: &str, cases: 
     record(
         cases,
         SECTION,
-        format!("{name} a key offered twice refused"),
+        format!("{name} RFC 7143 6.3 a key offered twice refused"),
         "a Login Reject (class 2) or no transition to full feature phase",
         format!("{}{}", answer.show(), if closed { ", closed" } else { "" }),
         passed,

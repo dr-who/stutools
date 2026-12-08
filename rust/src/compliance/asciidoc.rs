@@ -65,6 +65,19 @@ fn percent(t: &Tally) -> String {
     format!("{:.1} %", t.percent())
 }
 
+/// The score with the counts it comes from: "97.8 % (701 of 719 passed, 16 failed, 2 warned)".
+fn score_text(t: &Tally) -> String {
+    let mut text = format!("{} ({} of {} passed", percent(t), t.passed, t.scored());
+    if t.failed > 0 {
+        text.push_str(&format!(", {} failed", t.failed));
+    }
+    if t.warned > 0 {
+        text.push_str(&format!(", {} warned", t.warned));
+    }
+    text.push(')');
+    text
+}
+
 fn word(v: Verdict) -> &'static str {
     match v {
         Verdict::Pass => "pass",
@@ -152,13 +165,9 @@ fn title_page(out: &mut String, h: &Heading, levels: &[ScsiLevel], rows: &[Row])
         remark.push_str(&format!(" as {}", h.initiators.join(" and ")));
     }
     remark.push_str(&format!(
-        ". At {}: {} of {} cases passed ({}), {} failed, {} warned.",
+        ". At {}: score {}.",
         levels[0],
-        lowest.passed,
-        lowest.scored(),
-        percent(&lowest),
-        lowest.failed,
-        lowest.warned
+        score_text(&lowest)
     ));
     out.push_str(&format!(":revremark: {}\n", esc(&remark)));
     for attr in [
@@ -196,6 +205,10 @@ fn summary(out: &mut String, levels: &[ScsiLevel], rows: &[Row], devices: &[Devi
         ));
     }
     out.push_str("|===\n\n");
+    out.push_str(
+        "The score is 100 % less the share of the scored cases that failed. Informational cases are not \
+         scored, a warning (a \"should\" missed) is not a failure, and a section with no passes scores 0 %.\n\n",
+    );
     out.push_str(&matrix(rows, devices, levels));
     out.push_str(&suite_report::summary(devices, &lowest(rows), esc));
     let n = levels.len();
@@ -464,10 +477,10 @@ fn section(out: &mut String, s: &Section, levels: &[ScsiLevel], rows: &[Row], de
             } else {
                 String::new()
             };
-            format!("{at}{} of {} ({})", t.passed, t.scored(), percent(&t))
+            format!("{at}{}", score_text(&t))
         })
         .collect();
-    out.push_str(&format!("Passed: {}.\n\n", scores.join("; ")));
+    out.push_str(&format!("Score: {}.\n\n", scores.join("; ")));
     let found = findings(rows, s.name, devices);
     if found.is_empty() {
         return;

@@ -136,6 +136,9 @@ pub(super) struct Run<'a> {
     pub(super) separate: bool,
     /// A local SAS disk: TransportIDs are SAS addresses (SPC-6 7.6.4), not iSCSI names.
     pub(super) local: bool,
+    /// Whether REPORT SUPPORTED OPERATION CODES lists PERSISTENT RESERVE OUT service action 07h
+    /// (REGISTER AND MOVE); None when the device server has no list to give.
+    pub(super) move_listed: Option<bool>,
 }
 
 impl Run<'_> {
@@ -218,22 +221,39 @@ impl Run<'_> {
         cluster: bool,
     ) {
         let holder = read_holder(s);
+        self.holder_was(&holder, label, want, cluster);
+    }
+
+    /// `holder_is` for a holder read earlier, so a case can be judged after a later command decides
+    /// whether it runs.
+    pub(super) fn holder_was(
+        &mut self,
+        holder: &Result<Option<(u64, u8)>>,
+        label: &str,
+        want: Option<(u64, u8)>,
+        cluster: bool,
+    ) {
         let expected = match want {
             Some((k, t)) => format!("key {k:#x}, type {t}"),
             None => "none".into(),
         };
-        let passed = matches!(&holder, Ok(h) if *h == want);
-        self.verdict(label, expected, show_holder(&holder), passed, cluster);
+        let passed = matches!(holder, Ok(h) if *h == want);
+        self.verdict(label, expected, show_holder(holder), passed, cluster);
     }
 
-    pub(super) fn keys_are(
+    pub(super) fn keys_are(&mut self, s: &mut Port, label: &str, want: Vec<u64>, cluster: bool) {
+        let keys = read_keys(s);
+        self.keys_were(&keys, label, want, cluster);
+    }
+
+    /// `keys_are` for keys read earlier.
+    pub(super) fn keys_were(
         &mut self,
-        s: &mut Port,
+        keys: &Result<(u32, Vec<u64>)>,
         label: &str,
         mut want: Vec<u64>,
         cluster: bool,
     ) {
-        let keys = read_keys(s);
         want.sort_unstable();
         let expected = if want.is_empty() {
             "none".to_string()
@@ -242,8 +262,8 @@ impl Run<'_> {
             all.join(", ")
         };
         let passed =
-            matches!(&keys, Ok((_, k)) if { let mut k = k.clone(); k.sort_unstable(); k == want });
-        self.verdict(label, expected, show_keys(&keys), passed, cluster);
+            matches!(keys, Ok((_, k)) if { let mut k = k.clone(); k.sort_unstable(); k == want });
+        self.verdict(label, expected, show_keys(keys), passed, cluster);
     }
 
     /// Checks the unit attentions pending for `s` against SPC-5: `want` is the one that must be there,
