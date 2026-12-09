@@ -46,10 +46,12 @@ pub struct Config {
     pub chap_secret_file: Option<PathBuf>,
     /// `--chap-secret-env NAME`: the environment variable that holds the CHAP secret.
     pub chap_secret_env: Option<String>,
-    /// `--chap-target-user NAME` and `--chap-target-secret-file FILE`: the name and secret spit
-    /// expects the target to authenticate itself with, for the mutual CHAP cases of `--compliance`.
+    /// `--chap-target-user NAME`: mutual CHAP, the name the target must answer with. Its secret comes from
+    /// `--chap-target-secret-file FILE`, or the environment variable `--chap-target-secret-env NAME`
+    /// names (default SPIT_CHAP_TARGET_SECRET).
     pub chap_target_user: Option<String>,
     pub chap_target_secret_file: Option<PathBuf>,
+    pub chap_target_secret_env: Option<String>,
     /// `--chap-initiator-b NAME` with `--chap-secret-b-file FILE`: a second initiator name and secret,
     /// for the "different secrets for different initiator names" case.
     pub chap_initiator_b: Option<String>,
@@ -273,6 +275,7 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
         chap_secret_env: None,
         chap_target_user: None,
         chap_target_secret_file: None,
+        chap_target_secret_env: None,
         chap_initiator_b: None,
         chap_secret_b_file: None,
         fault_lba: None,
@@ -416,6 +419,7 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
             "--chap-secret-env" => c.chap_secret_env = Some(v.to_string()),
             "--chap-target-user" => c.chap_target_user = Some(v.to_string()),
             "--chap-target-secret-file" => c.chap_target_secret_file = Some(v.into()),
+            "--chap-target-secret-env" => c.chap_target_secret_env = Some(v.to_string()),
             "--chap-initiator-b" => c.chap_initiator_b = Some(v.to_string()),
             "--chap-secret-b-file" => c.chap_secret_b_file = Some(v.into()),
             "--fault-lba" => {

@@ -2,7 +2,7 @@
 //! CAPACITY (16), the answering port and REPORT TARGET PORT GROUPS (`collect`). Whether two paths agree is
 //! judged on the identity table's rows (`report::identity_differences`).
 
-use super::credentials::login_with_fallback;
+use super::credentials::{Chap, login_with_fallback};
 use super::login::Negotiated;
 use super::path::Path;
 use super::scsi::{self, Designator, Inquiry, PortGroup};
@@ -22,7 +22,7 @@ pub struct Collected {
     pub own_port: Option<u16>,
 }
 
-pub fn collect(path: &Path, initiator: &str, chap: Option<(&str, &[u8])>) -> Result<Collected> {
+pub fn collect(path: &Path, initiator: &str, chap: Option<Chap<'_>>) -> Result<Collected> {
     let mut session = login_with_fallback(path, initiator, chap, "CRC32C,None")?;
     let negotiated = session.negotiated.clone();
     let collected = gather(&mut session, negotiated)?;
@@ -35,11 +35,7 @@ pub type TargetLuns = (Negotiated, Vec<(u16, Result<Collected>)>);
 
 /// Logs in to `path`'s target once and collects every LUN it reports (REPORT LUNS), in its order, each
 /// with its own result. A target that cannot report its LUNs is collected at `path`'s LUN alone.
-pub fn collect_luns(
-    path: &Path,
-    initiator: &str,
-    chap: Option<(&str, &[u8])>,
-) -> Result<TargetLuns> {
+pub fn collect_luns(path: &Path, initiator: &str, chap: Option<Chap<'_>>) -> Result<TargetLuns> {
     let mut session = login_with_fallback(path, initiator, chap, "CRC32C,None")?;
     let negotiated = session.negotiated.clone();
     let luns = scsi::report_luns(&mut session)

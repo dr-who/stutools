@@ -417,7 +417,7 @@ fn mutual_cases(
             cases,
             SECTION,
             format!("{name} mutual CHAP"),
-            "SKIP: no --chap-target-secret-file",
+            "SKIP: no --chap-target-user",
         );
         return;
     };

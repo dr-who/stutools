@@ -338,6 +338,63 @@ pub fn login(
     login_with_offer(portal, target, initiator, chap, digest, CHAP_OFFER)
 }
 
+/// The length of the challenge spit sends for mutual CHAP: as long as the longest digest it offers.
+const MUTUAL_CHALLENGE: usize = 32;
+
+/// Logs in with CHAP: one-way, or when `chap` names the target's name and secret, mutual (RFC 7143
+/// 12.1.3). Then spit sends its own challenge with its response, and the login fails unless the target
+/// answers it with the target's secret and under that name.
+pub fn login_chap(
+    portal: &str,
+    target: &str,
+    initiator: &str,
+    chap: super::credentials::Chap<'_>,
+    digest: &str,
+) -> Result<Session> {
+    let Some((name, target_secret)) = chap.target else {
+        return login(
+            portal,
+            target,
+            initiator,
+            Some((chap.user, chap.secret)),
+            digest,
+        );
+    };
+    let (identifier, challenge) = mutual_challenge();
+    let plan = Plan {
+        isid: random_isid(),
+        chap: Some((chap.user, chap.secret)),
+        chap_offer: CHAP_OFFER,
+        mutual: Some(Mutual {
+            secret: target_secret,
+            identifier,
+            challenge: &challenge,
+            base64: false,
+        }),
+        keys: SessionKeys::spit(digest).offer(initiator, target)?,
+    };
+    let established = establish(portal, target, initiator, plan)?;
+    target_named(established.negotiated.target_chap_name.as_deref(), name)?;
+    Ok(Session::from(established))
+}
+
+/// A fresh identifier and challenge for spit's half of mutual CHAP.
+pub(super) fn mutual_challenge() -> (u8, Vec<u8>) {
+    let identifier = chap::random_bytes(1)[0];
+    (identifier, chap::random_bytes(MUTUAL_CHALLENGE))
+}
+
+/// Whether the target answered spit's mutual CHAP challenge under the name spit expects.
+pub(super) fn target_named(answered: Option<&str>, want: &str) -> Result<()> {
+    match answered {
+        Some(name) if name == want => Ok(()),
+        Some(name) => Err(format!(
+            "mutual CHAP: the target answered as {name}, not {want} (--chap-target-user)"
+        )),
+        None => Err("mutual CHAP: the target did not answer spit's challenge".into()),
+    }
+}
+
 /// `login`, with the CHAP algorithms offered given explicitly, in order of preference (CHAP_A).
 pub fn login_with_offer(
     portal: &str,

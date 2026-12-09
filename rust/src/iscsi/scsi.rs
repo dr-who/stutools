@@ -96,12 +96,16 @@ fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The ALUA state of a LUN with no target port groups (INQUIRY TPGS 0): there is no ALUA, so a host's
+/// multipath uses every path alike.
+pub const NO_ALUA: &str = "none (all active)";
+
 /// Standard INQUIRY data: peripheral type, ALUA support, vendor, product and revision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inquiry {
     pub peripheral: u8,
     /// TPGS (SPC-6 6.7.2): 0 when the device has no target port groups, so no REPORT TARGET PORT
-    /// GROUPS either.
+    /// GROUPS either (`NO_ALUA`).
     pub tpgs: u8,
     pub vendor: String,
     pub product: String,

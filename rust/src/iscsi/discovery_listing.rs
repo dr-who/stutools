@@ -21,7 +21,7 @@ struct Lun {
 pub fn discover(config: &Config) -> Result<()> {
     let initiator = config.iscsi_initiator.as_deref().unwrap_or_default();
     let secret = chap_from_config(config)?;
-    let chap = secret.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+    let chap = secret.as_ref().map(|c| c.chap());
     let mut tally = Tally::default();
     // Every target any portal reports, with every address any of them gives, once.
     let mut targets: Vec<(String, Vec<String>)> = Vec::new();
@@ -47,6 +47,8 @@ pub fn discover(config: &Config) -> Result<()> {
     let mut rows = vec![DISCOVERY_COLUMNS.map(String::from).to_vec()];
     let mut seen: Vec<Seen> = Vec::new();
     let mut differ: Vec<String> = Vec::new();
+    // What each multipath model in the table means, once each.
+    let mut explained: Vec<String> = Vec::new();
     let mut first = None;
     for (target, addresses) in &targets {
         let mut luns: Vec<Lun> = Vec::new();
@@ -142,6 +144,21 @@ pub fn discover(config: &Config) -> Result<()> {
                 block: c.block_len,
                 rows: vec![rows.len()],
             });
+            let multipath = Multipath::of(&good.iter().map(|(_, c)| *c).collect::<Vec<_>>());
+            for (group, state) in &multipath.unreached {
+                if !note.is_empty() {
+                    note.push_str("; ");
+                }
+                note.push_str(&format!(
+                    "no path to its {} group {group}",
+                    short_state(*state)
+                ));
+            }
+            for line in multipath.explained() {
+                if !explained.contains(&line) {
+                    explained.push(line);
+                }
+            }
             let states = |f: &dyn Fn(&Collected) -> String| {
                 summary(good.iter().map(|(_, c)| f(c)).collect())
             };
@@ -157,10 +174,10 @@ pub fn discover(config: &Config) -> Result<()> {
                 c.inquiry.revision.clone(),
                 format!("{}/{}", good.len(), addresses.len()),
                 states(&|c| {
-                    if c.login.chap_algorithm.is_some() {
-                        "CHAP"
-                    } else {
-                        "none"
+                    match (&c.login.chap_algorithm, &c.login.target_chap_name) {
+                        (Some(_), Some(_)) => "mutual CHAP",
+                        (Some(_), None) => "CHAP",
+                        (None, _) => "none",
                     }
                     .into()
                 }),
@@ -172,7 +189,7 @@ pub fn discover(config: &Config) -> Result<()> {
                     }
                     .into()
                 }),
-                states(&alua),
+                multipath.to_string(),
                 lun_id(c),
                 c.serial.clone(),
                 note,
@@ -190,7 +207,8 @@ pub fn discover(config: &Config) -> Result<()> {
         }
     }
     print_columns(&rows);
-    let (summary, notes) = tally.footer(initiator);
+    let (summary, mut notes) = tally.footer(initiator);
+    notes.extend(explained);
     crate::columns::print_footer(&summary, &notes);
     if tally.open > 0 {
         super::credentials::warn_no_authentication(&format!(
@@ -245,12 +263,184 @@ fn identity(c: &Collected) -> (String, String, u64, u32) {
     (lun_id(c), c.serial.clone(), c.last_lba, c.block_len)
 }
 
-/// The ALUA state of the port group the answering port is in, or "-".
-fn alua(c: &Collected) -> String {
-    c.own_port
-        .and_then(|port| c.groups.iter().find(|g| g.ports.contains(&port)))
-        .map(|g| scsi::state_name(g.state).to_string())
-        .unwrap_or_else(|| "-".into())
+/// How a host's multipath can use a LUN, from INQUIRY TPGS and REPORT TARGET PORT GROUPS (SPC-6 5.16) as
+/// each path read them: the model, how the active group moves (ALUA failover), the access state of each
+/// path, and the port groups no path reached.
+#[derive(Debug, PartialEq)]
+struct Multipath {
+    model: Model,
+    /// For ALUA: who moves the active group, the target (implicit) or the host (explicit).
+    failover: Option<&'static str>,
+    /// Each state the paths are in, with how many, most first.
+    states: Vec<(&'static str, usize)>,
+    /// The port groups no path answered from: their IDs and states.
+    unreached: Vec<(u16, u8)>,
+}
+
+/// The ways a LUN's paths can serve I/O.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Model {
+    /// No ALUA (TPGS 0): the target makes every path alike.
+    Symmetric,
+    /// ALUA, and every group active/optimized.
+    ActiveActive,
+    /// ALUA, every group active, some non-optimized (often the other controller's ports).
+    Asymmetric,
+    /// ALUA, some groups standby, unavailable or offline: they serve no I/O until a failover.
+    ActivePassive,
+    /// ALUA, and no group active.
+    NoneActive,
+    /// TPGS says ALUA, but REPORT TARGET PORT GROUPS gave no group.
+    NoGroups,
+}
+
+impl Model {
+    fn name(self) -> &'static str {
+        match self {
+            Model::Symmetric => "active/active, no ALUA",
+            Model::ActiveActive => "active/active",
+            Model::Asymmetric => "active/active, asymmetric",
+            Model::ActivePassive => "active/passive",
+            Model::NoneActive => "no active path",
+            Model::NoGroups => "ALUA, no port groups",
+        }
+    }
+
+    fn meaning(self) -> &'static str {
+        match self {
+            Model::Symmetric => {
+                "every path serves I/O alike; the target has no ALUA (INQUIRY TPGS 0)"
+            }
+            Model::ActiveActive => "every path is active/optimized and serves I/O alike",
+            Model::Asymmetric => {
+                "every path serves I/O, but non-optimized paths are slower (often through the \
+                 other controller); multipath sends I/O to the optimized ones"
+            }
+            Model::ActivePassive => {
+                "only the active paths serve I/O; standby or unavailable paths take over after a \
+                 failover"
+            }
+            Model::NoneActive => "no path can serve I/O now",
+            Model::NoGroups => "INQUIRY claims ALUA, but REPORT TARGET PORT GROUPS gives no group",
+        }
+    }
+}
+
+impl Multipath {
+    fn of(paths: &[&Collected]) -> Multipath {
+        let seen: Vec<(u8, &[scsi::PortGroup], Option<u16>)> = paths
+            .iter()
+            .map(|c| (c.inquiry.tpgs, c.groups.as_slice(), c.own_port))
+            .collect();
+        Multipath::from_paths(&seen)
+    }
+
+    /// From each path's TPGS, port groups and answering port.
+    fn from_paths(paths: &[(u8, &[scsi::PortGroup], Option<u16>)]) -> Multipath {
+        let Some(&(tpgs, _, _)) = paths.iter().find(|(tpgs, _, _)| *tpgs != 0) else {
+            return Multipath {
+                model: Model::Symmetric,
+                failover: None,
+                states: Vec::new(),
+                unreached: Vec::new(),
+            };
+        };
+        let mut groups: Vec<&scsi::PortGroup> = Vec::new();
+        for g in paths.iter().flat_map(|(_, gs, _)| gs.iter()) {
+            if !groups.iter().any(|seen| seen.id == g.id) {
+                groups.push(g);
+            }
+        }
+        let any = |states: &[u8]| groups.iter().any(|g| states.contains(&g.state));
+        let (optimized, non_optimized, passive) = (any(&[0]), any(&[1, 4]), any(&[2, 3, 0xe]));
+        let model = if groups.is_empty() {
+            Model::NoGroups
+        } else if !optimized && !non_optimized {
+            Model::NoneActive
+        } else if passive {
+            Model::ActivePassive
+        } else if non_optimized {
+            Model::Asymmetric
+        } else {
+            Model::ActiveActive
+        };
+        let mut states: Vec<(&'static str, usize)> = Vec::new();
+        let mut reached: Vec<u16> = Vec::new();
+        for (_, gs, port) in paths {
+            let group = port.and_then(|p| gs.iter().find(|g| g.ports.contains(&p)));
+            if let Some(g) = group {
+                reached.push(g.id);
+            }
+            let state = group.map_or("in no group", |g| short_state(g.state));
+            match states.iter_mut().find(|(s, _)| *s == state) {
+                Some((_, n)) => *n += 1,
+                None => states.push((state, 1)),
+            }
+        }
+        states.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        Multipath {
+            model,
+            failover: match tpgs {
+                1 => Some("implicit"),
+                2 => Some("explicit"),
+                _ => Some("implicit and explicit"),
+            },
+            states,
+            unreached: groups
+                .iter()
+                .filter(|g| !reached.contains(&g.id))
+                .map(|g| (g.id, g.state))
+                .collect(),
+        }
+    }
+
+    /// What the table's model and failover mean, a line each.
+    fn explained(&self) -> Vec<String> {
+        let mut lines = vec![format!("# {}: {}", self.model.name(), self.model.meaning())];
+        match self.failover {
+            Some("implicit") => {
+                lines.push("# implicit ALUA: the target moves the active group itself".into())
+            }
+            Some("explicit") => lines.push(
+                "# explicit ALUA: the host moves the active group (SET TARGET PORT GROUPS)".into(),
+            ),
+            Some(_) => lines.push(
+                "# implicit and explicit ALUA: the target or the host (SET TARGET PORT GROUPS) \
+                 moves the active group"
+                    .into(),
+            ),
+            None => {}
+        }
+        lines
+    }
+}
+
+impl std::fmt::Display for Multipath {
+    /// "active/passive, implicit ALUA: 2 optimized, 2 standby"; the states only when the paths differ.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.model.name())?;
+        if let Some(failover) = self.failover {
+            write!(f, ", {failover} ALUA")?;
+        }
+        if self.states.len() > 1 {
+            let each: Vec<String> = self
+                .states
+                .iter()
+                .map(|(s, n)| format!("{n} {s}"))
+                .collect();
+            write!(f, ": {}", each.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+/// An ALUA access state, short, for counting paths in it.
+fn short_state(state: u8) -> &'static str {
+    match state {
+        0x0 => "optimized",
+        0x1 => "non-optimized",
+        other => scsi::state_name(other),
+    }
 }
 
 /// One value when every path agrees, else each value with its count, most first: "28 active/optimized, 4
@@ -322,8 +512,20 @@ impl Tally {
 
 /// The columns: the short ones first, so they line up, then the ID and serial, whose lengths vary.
 pub(super) const DISCOVERY_COLUMNS: [&str; 14] = [
-    "TARGET", "LUN", "SIZE", "BLOCK", "VENDOR", "MODEL", "REV", "PATHS", "AUTH", "DIGEST", "ALUA",
-    "ID", "SERIAL", "NOTE",
+    "TARGET",
+    "LUN",
+    "SIZE",
+    "BLOCK",
+    "VENDOR",
+    "MODEL",
+    "REV",
+    "PATHS",
+    "AUTH",
+    "DIGEST",
+    "MULTIPATH",
+    "ID",
+    "SERIAL",
+    "NOTE",
 ];
 
 /// One LUN of one target as the listing saw it, for the check that different LUNs report different IDs.
@@ -389,8 +591,13 @@ fn lun_id(c: &Collected) -> String {
 
 /// Why a login was refused, in a few words, with what to do about it.
 pub(super) fn refusal(error: &str) -> String {
-    if error.contains(super::credentials::CHAP_REFUSED) {
-        "CHAP refused: check --chap-user and the secret file".into()
+    use super::credentials::{MUTUAL_REFUSED, TARGET_UNPROVEN};
+    if error.contains(TARGET_UNPROVEN) {
+        "target failed mutual CHAP: wrong target secret, or not the target".into()
+    } else if error.contains(MUTUAL_REFUSED) {
+        "mutual CHAP refused: check both users and secrets, or it has no mutual CHAP".into()
+    } else if error.contains(super::credentials::CHAP_REFUSED) {
+        "CHAP refused: check --chap-user and the secret, or it needs mutual CHAP (--chap-target-user)".into()
     } else if error.contains("authentication failure") {
         "needs CHAP: --chap-user, secret in SPIT_CHAP_SECRET".into()
     } else if error.contains("target not found") {
@@ -457,6 +664,46 @@ mod tests {
     }
 
     #[test]
+    fn multipath_models_from_tpgs_and_port_groups() {
+        let group = |id, state, ports: &[u16]| scsi::PortGroup {
+            id,
+            state,
+            status: 0,
+            ports: ports.to_vec(),
+        };
+        // No ALUA: every path alike.
+        let m = Multipath::from_paths(&[(0, &[], None), (0, &[], None)]);
+        assert_eq!(m.to_string(), "active/active, no ALUA");
+        // Two controllers: A's ports optimized, B's standby, a path to each port.
+        let groups = [group(1, 0, &[1, 2]), group(2, 2, &[3, 4])];
+        let paths: Vec<_> = (1..=4).map(|p| (1, &groups[..], Some(p))).collect();
+        let m = Multipath::from_paths(&paths);
+        assert_eq!(m.model, Model::ActivePassive);
+        assert_eq!(
+            m.to_string(),
+            "active/passive, implicit ALUA: 2 optimized, 2 standby"
+        );
+        assert!(m.unreached.is_empty());
+        // Only A's ports reached: B's standby group is the missing failover.
+        let m = Multipath::from_paths(&paths[..2]);
+        assert_eq!(m.to_string(), "active/passive, implicit ALUA");
+        assert_eq!(m.unreached, [(2, 2)]);
+        // B non-optimized, explicit failover.
+        let groups = [group(1, 0, &[1, 2]), group(2, 1, &[3, 4])];
+        let paths: Vec<_> = (1..=4).map(|p| (2, &groups[..], Some(p))).collect();
+        assert_eq!(
+            Multipath::from_paths(&paths).to_string(),
+            "active/active, asymmetric, explicit ALUA: 2 optimized, 2 non-optimized"
+        );
+        // 32 nodes, each its own group, all optimized.
+        let groups: Vec<_> = (1..=32).map(|n| group(n, 0, &[n])).collect();
+        let paths: Vec<_> = (1..=32).map(|p| (3, &groups[..], Some(p))).collect();
+        let m = Multipath::from_paths(&paths);
+        assert_eq!(m.to_string(), "active/active, implicit and explicit ALUA");
+        assert_eq!(m.states, [("optimized", 32)]);
+    }
+
+    #[test]
     fn path_states_are_one_value_or_counts() {
         let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(summary(v(&["active/optimized"; 32])), "active/optimized");
@@ -513,6 +760,24 @@ mod tests {
         assert!(
             refusal("login refused: status class 2 detail 2 (authorization failure)")
                 .contains("ACL")
+        );
+        let chap = crate::iscsi::credentials::Chap {
+            user: "alice",
+            secret: b"s",
+            target: Some(("array", b"t")),
+        };
+        let failed = |e: &str| crate::iscsi::credentials::chap_failure(e, chap, "");
+        assert!(
+            refusal(&failed(
+                "login refused: status class 2 detail 1 (authentication failure)"
+            ))
+            .starts_with("mutual CHAP refused")
+        );
+        assert!(
+            refusal(&failed(
+                "mutual CHAP: the target's CHAP_R is wrong (16 bytes)"
+            ))
+            .starts_with("target failed mutual CHAP")
         );
     }
 }

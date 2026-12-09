@@ -24,7 +24,7 @@ pub struct PathStats {
 /// The name of an ALUA tier, as the totals report it.
 fn alua_name(alua: Option<u8>) -> &'static str {
     match alua {
-        None => "-",
+        None => "none",
         Some(0) => "optimized",
         Some(1) => "non-optimized",
         Some(_) => "standby",

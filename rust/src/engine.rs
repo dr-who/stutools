@@ -25,7 +25,7 @@ use std::{
 struct PathPlan {
     paths: Vec<PathSpec>,
     initiator: String,
-    chap: Option<(String, Vec<u8>)>,
+    chap: Option<crate::iscsi::credentials::ChapSecrets>,
     hostid: [u8; 16],
     policy: Policy,
 }
@@ -500,7 +500,7 @@ fn check_paths(c: &Config, target: Target, records: &[Request]) -> Result<Checke
     }
     let initiator = c.iscsi_initiator.as_deref().unwrap_or("");
     let chap = credentials::chap_from_config(c)?;
-    let chap_ref = chap.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+    let chap_ref = chap.as_ref().map(|c| c.chap());
     let hostid = random_hostid()?;
     let probe = open_paths(
         &target.paths,
@@ -1487,7 +1487,7 @@ impl Run {
             && p.lo.is_multiple_of(4096);
         let mut queue = match &p.paths {
             Some(plan) => {
-                let chap = plan.chap.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+                let chap = plan.chap.as_ref().map(|c| c.chap());
                 let connection = open_paths(
                     &plan.paths,
                     IscsiFabric::new(&plan.initiator, chap),

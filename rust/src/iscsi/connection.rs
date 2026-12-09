@@ -1,7 +1,7 @@
 //! iSCSI as a path transport for the shared multi-path pool: `IscsiFabric` logs in to a portal and reads
 //! the LUN's geometry, and a session sends each request as one READ(10) or WRITE(10).
 
-use super::credentials::login_with_fallback;
+use super::credentials::{Chap, ChapSecrets, login_with_fallback};
 use super::path::Path;
 use super::scsi;
 use super::session::Session;
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// How the pool opens an iSCSI path: the initiator name, and CHAP where a target asks for it.
 pub struct IscsiFabric {
     initiator: String,
-    chap: Option<(String, Vec<u8>)>,
+    chap: Option<ChapSecrets>,
     /// The LUN the first path reached (its VPD 0x83 logical unit designators) and that path's label.
     first_lun: Mutex<Option<(String, String)>>,
 }
@@ -25,10 +25,10 @@ static LUN_SAID: AtomicBool = AtomicBool::new(false);
 static PATHS_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 impl IscsiFabric {
-    pub fn new(initiator: &str, chap: Option<(&str, &[u8])>) -> Self {
+    pub fn new(initiator: &str, chap: Option<Chap<'_>>) -> Self {
         Self {
             initiator: initiator.to_string(),
-            chap: chap.map(|(u, s)| (u.to_string(), s.to_vec())),
+            chap: chap.map(ChapSecrets::from),
             first_lun: Mutex::new(None),
         }
     }
@@ -43,7 +43,7 @@ impl IscsiFabric {
             "# path {} {}: authentication: {}, header digest: {}, data digest: {}, ALUA: {}",
             path.portal,
             path.target,
-            super::credentials::authentication(n, self.chap.as_ref().map(|(u, _)| u.as_str())),
+            super::credentials::authentication(n, self.chap.as_ref().map(|c| c.user.as_str())),
             digest(n.header_digest),
             digest(n.data_digest),
             lun.alua
@@ -127,7 +127,7 @@ impl Fabric for IscsiFabric {
     }
 
     fn open(&self, path: &Path) -> Result<(Session, Geometry)> {
-        let chap = self.chap.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+        let chap = self.chap.as_ref().map(ChapSecrets::chap);
         let mut session = login_with_fallback(path, &self.initiator, chap, "CRC32C,None")?;
         let designators = scsi::designators(&mut session)?;
         self.same_lun(path, &designators)?;
@@ -180,6 +180,9 @@ fn access_tier(
     session: &mut Session,
     designators: &[scsi::Designator],
 ) -> Result<(Option<u8>, String)> {
+    if scsi::inquiry(session)?.tpgs == 0 {
+        return Ok((None, scsi::NO_ALUA.into()));
+    }
     let Ok(groups) = scsi::port_groups(session) else {
         return Ok((None, "not reported".into()));
     };

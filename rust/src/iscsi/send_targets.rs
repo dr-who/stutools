@@ -1,6 +1,7 @@
 //! iSCSI discovery (RFC 7143 4.3, 13.4 and 13.21): a discovery session to a portal, the text request
 //! `SendTargets=All`, and the targets its answer names with every address each is reachable on.
 
+use super::credentials::Chap;
 use super::login::{LOGIN_CMD_SN, LOGIN_ITT, connect_stream, exchange, random_isid};
 use super::pdu::{self, LoginRequest, Stage};
 use crate::Result;
@@ -18,44 +19,47 @@ pub struct Discovered {
 pub fn discover_targets(
     portal: &str,
     initiator: &str,
-    chap: Option<(&str, &[u8])>,
+    chap: Option<Chap<'_>>,
 ) -> Result<Vec<Discovered>> {
-    use super::credentials::{CHAP_REFUSED, CHECK_CHAP, NEEDS_CHAP};
+    use super::credentials::{NEEDS_CHAP, chap_failure};
     match discover_with(portal, initiator, None) {
         Err(e) if e.contains("authentication failure") => match chap {
             None => Err(format!("{e}: discovery: {NEEDS_CHAP}")),
-            Some((user, _)) => discover_with(portal, initiator, chap).map_err(|e| {
-                if e.contains("authentication failure") {
-                    format!("{e}: discovery: {CHAP_REFUSED} {user}; {CHECK_CHAP}")
-                } else {
-                    e
-                }
-            }),
+            Some(c) => discover_with(portal, initiator, chap)
+                .map_err(|e| chap_failure(&e, c, "discovery: ")),
         },
         found => found,
     }
 }
 
-/// One SendTargets discovery session, with CHAP first when `chap` is given.
-fn discover_with(
-    portal: &str,
-    initiator: &str,
-    chap: Option<(&str, &[u8])>,
-) -> Result<Vec<Discovered>> {
+/// One SendTargets discovery session, with CHAP first when `chap` is given, mutual when it names the
+/// target's secret.
+fn discover_with(portal: &str, initiator: &str, chap: Option<Chap<'_>>) -> Result<Vec<Discovered>> {
+    use super::login::{Mutual, chap_stage, mutual_challenge, target_named};
     let mut stream = connect_stream(portal)?;
     let isid = random_isid();
     let mut exp_stat_sn = 0;
     let mut text = discovery_keys(initiator);
-    if let Some(credentials) = chap {
-        let done = super::login::chap_stage(
+    if let Some(chap) = chap {
+        let (identifier, challenge) = mutual_challenge();
+        let mutual = chap.target.map(|(_, secret)| Mutual {
+            secret,
+            identifier,
+            challenge: &challenge,
+            base64: false,
+        });
+        let done = chap_stage(
             &mut stream,
             isid,
             initiator,
             None,
-            credentials,
+            (chap.user, chap.secret),
             super::login::CHAP_OFFER,
-            None,
+            mutual,
         )?;
+        if let Some((name, _)) = chap.target {
+            target_named(done.target_name.as_deref(), name)?;
+        }
         exp_stat_sn = done.exp_stat_sn;
         // The name and session type went with the first request.
         text.retain(|(k, _)| k != "InitiatorName" && k != "SessionType");

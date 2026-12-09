@@ -11,7 +11,7 @@ const NETWORK: &str = r#"iSCSI and NVMe/TCP: spit is the initiator; each run use
   --chap-user NAME   CHAP; the secret in $SPIT_CHAP_SECRET or --chap-secret-file
   T=iqn.2026-10.com.example:lun I=iqn.2026-11.com.example   # used below
 
-Discover (a row per LUN: its paths, ALUA state, ID and serial):
+Discover (a row per LUN: paths, active/active or active/passive, ID, serial):
   spit --iscsi 10.0.0.1
   spit --portal 10.0.0.1,10.0.0.2,10.0.0.3
   spit --nvme 10.0.0.5:8009
@@ -38,6 +38,8 @@ Log in and test compliance (RFC 7143, SPC, SBC; test LUNs only, it writes):
   spit --target $T --portal 10.0.0.1 --chap-user alice
   spit --target $T --portal 10.0.0.1 --chap-user alice --chap-secret-file FILE
   spit --iscsi 10.0.0.1 --chap-user alice
+  export SPIT_CHAP_TARGET_SECRET='its-secret'    # mutual CHAP
+  spit --target $T --portal 10.0.0.1 --chap-user alice --chap-target-user array
   spit --target $T --portal 10.0.0.1 --initiator-iqn $I:host1
 
 Other ways to name the paths (every --target at every --portal; one LUN):
@@ -169,9 +171,11 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself; one LUN per ru
   --chap-user NAME [--chap-secret-file FILE | --chap-secret-env VAR]
                   CHAP, when the target asks for it. The secret comes from
                   FILE (mode 0600), VAR or $SPIT_CHAP_SECRET; spit says which
-  --chap-target-user NAME, --chap-target-secret-file FILE
-                  the name and secret spit expects back for mutual CHAP
-                  (--compliance); the secret is read from the file
+  --chap-target-user NAME [--chap-target-secret-file FILE |
+                           --chap-target-secret-env VAR]
+                  mutual CHAP, for a target that requires it: the target
+                  must answer as NAME with its own secret, from FILE (mode
+                  0600), VAR or $SPIT_CHAP_TARGET_SECRET; else spit stops
   --chap-initiator-b NAME, --chap-secret-b-file FILE
                   a second initiator name and secret, to check a target
                   that keeps a different secret per initiator name

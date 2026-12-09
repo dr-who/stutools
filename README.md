@@ -87,6 +87,7 @@ paths to it, and tests the target against RFC 7143, SAM-6, SPC and SBC.
 | `--nsid N` | The NVMe namespace (default: the subsystem's first active one) |
 | `--initiator-iqn IQN` | spit's name, for the target's ACL. Default: `InitiatorName` in `/etc/iscsi/initiatorname.iscsi`, else `iqn.2026-11.spit:HOSTNAME`; `spit -h` shows it |
 | `--chap-user NAME` | CHAP, when the target asks for it. The secret comes from `$SPIT_CHAP_SECRET`, `--chap-secret-env VAR` or `--chap-secret-file FILE` (mode 0600) |
+| `--chap-target-user NAME` | Mutual CHAP: the target must answer as NAME with its own secret, from `$SPIT_CHAP_TARGET_SECRET`, `--chap-target-secret-env VAR` or `--chap-target-secret-file FILE`; else spit stops |
 
 `--target` and `--portal` take comma lists and repeat, and they combine: every
 target name at every portal, so two names and two portals are four paths.
@@ -122,6 +123,8 @@ export SPIT_CHAP_SECRET='the-secret'
 spit --target $T --portal 10.0.0.1 --chap-user alice
 spit --target $T --portal 10.0.0.1 --chap-user alice --chap-secret-file chap.secret
 spit --iscsi 10.0.0.1 --chap-user alice
+export SPIT_CHAP_TARGET_SECRET='its-secret'    # mutual CHAP
+spit --target $T --portal 10.0.0.1 --chap-user alice --chap-target-user array
 spit --target $T --portal 10.0.0.1 --initiator-iqn $I:host1
 spit --target $T --portal 10.0.0.1 -c rs0k4 -t 1 -d 20
 ```

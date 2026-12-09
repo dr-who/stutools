@@ -38,8 +38,9 @@ pub fn cases(
 ) -> Result<()> {
     let initiator = config.iscsi_initiator.as_deref().unwrap_or_default();
     let secret = credentials::chap_from_config(config)?;
-    let chap_good = secret.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
-    let paths = targets(&config.iscsi, initiator, chap_good)?;
+    let chap_good = secret.as_ref().map(|c| c.one_way());
+    let chap_full = secret.as_ref().map(|c| c.chap());
+    let paths = targets(&config.iscsi, initiator, chap_full)?;
     let wrong = b"not-the-secret".to_vec();
     let chap_bad = config.chap_user.as_deref().map(|u| (u, wrong.as_slice()));
     let reachable = login_cases::run(&paths, initiator, chap_good, chap_bad, cases, untested);
@@ -48,7 +49,7 @@ pub fn cases(
     let creds_of = |r: &Reachable| if r.chap { chap_good } else { None };
     let collected: Vec<Result<Collected>> = reachable
         .iter()
-        .map(|r| identity::collect(r.path, initiator, creds_of(r)))
+        .map(|r| identity::collect(r.path, initiator, chap_full.filter(|_| r.chap)))
         .collect();
     for (r, c) in reachable.iter().zip(&collected) {
         let Ok(c) = c else { continue };
@@ -73,15 +74,7 @@ pub fn cases(
     let states = scsi_cases::run(&reachable, &collected, cases);
     if chap_good.is_some() {
         chap_cases::run(&reachable, initiator, chap_good, chap_bad, cases);
-        let t_secret = match &config.chap_target_secret_file {
-            Some(f) => credentials::read_secret(f)?,
-            None => Vec::new(),
-        };
-        let target_creds = config
-            .chap_target_user
-            .as_deref()
-            .filter(|_| !t_secret.is_empty())
-            .map(|u| (u, t_secret.as_slice()));
+        let target_creds = chap_full.and_then(|c| c.target);
         let secret_b = match &config.chap_secret_b_file {
             Some(f) => credentials::read_secret(f)?,
             None => Vec::new(),
@@ -134,7 +127,11 @@ pub fn cases(
 
 /// The targets to test: each HOST/IQN as given, and every target a HOST alone reports, at each of its
 /// addresses.
-fn targets(entries: &[String], initiator: &str, chap: Option<(&str, &[u8])>) -> Result<Vec<Path>> {
+fn targets(
+    entries: &[String],
+    initiator: &str,
+    chap: Option<credentials::Chap<'_>>,
+) -> Result<Vec<Path>> {
     let mut out = Vec::new();
     for entry in entries {
         if entry.contains('/') {

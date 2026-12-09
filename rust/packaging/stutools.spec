@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.3
+Version:        3.0.4
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,12 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Wed Dec 09 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.4-1
+- Mutual CHAP for workloads, listings and inspect: --chap-target-user.
+- A target that fails mutual CHAP stops spit.
+- The listing's MULTIPATH column: active/active, asymmetric or active/passive.
+- A LUN without ALUA says so: none (all active).
+
 * Wed Dec 09 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.3-1
 - The listing is a row per LUN, with its PATHS and ALUA state across them.
 - --portal without --target lists every LUN the portals offer.

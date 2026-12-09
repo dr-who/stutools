@@ -79,10 +79,16 @@ fn rows(results: &[Result<Collected>]) -> Vec<Row> {
         row(
             "authentication",
             false,
-            ok(&|c| match c.login.chap_algorithm {
-                Some(n) => format!("CHAP ({})", super::credentials::algorithm_name(n)),
-                None => "none".into(),
-            }),
+            ok(
+                &|c| match (c.login.chap_algorithm, &c.login.target_chap_name) {
+                    (Some(n), Some(target)) => format!(
+                        "mutual CHAP ({}), target {target}",
+                        super::credentials::algorithm_name(n)
+                    ),
+                    (Some(n), None) => format!("CHAP ({})", super::credentials::algorithm_name(n)),
+                    (None, _) => "none".into(),
+                },
+            ),
         ),
         row(
             "header digest",
@@ -127,6 +133,7 @@ fn rows(results: &[Result<Collected>]) -> Vec<Row> {
             "this path ALUA",
             false,
             ok(&|c| match c.own_port {
+                _ if c.inquiry.tpgs == 0 => scsi::NO_ALUA.into(),
                 Some(port) => c
                     .groups
                     .iter()
@@ -193,7 +200,7 @@ pub fn run(config: &Config) -> Result<()> {
         .map(|p| parse_path(p))
         .collect::<Result<_>>()?;
     let secret = super::credentials::chap_from_config(config)?;
-    let chap = secret.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+    let chap = secret.as_ref().map(|c| c.chap());
     let results: Vec<Result<Collected>> =
         paths.iter().map(|p| collect(p, initiator, chap)).collect();
 
