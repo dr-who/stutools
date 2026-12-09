@@ -82,7 +82,7 @@ paths to it, and tests the target against RFC 7143, SAM-6, SPC and SBC.
 | Option | What it names |
 |---|---|
 | `--target NAME` | The storage target: an `iqn.`, `eui.` or `naa.` name is iSCSI, an `nqn.` name an NVMe/TCP subsystem |
-| `--portal HOST[:PORT]` | Where to connect; port 3260 for iSCSI, 4420 for NVMe/TCP |
+| `--portal HOST[:PORT]` | Where to connect; port 3260 for iSCSI, 4420 for NVMe/TCP. Without `--target`, lists every LUN the portals offer, a row per LUN with its paths |
 | `--lun N` | The LUN within an iSCSI target (default 0) |
 | `--nsid N` | The NVMe namespace (default: the subsystem's first active one) |
 | `--initiator-iqn IQN` | spit's name, for the target's ACL. Default: `InitiatorName` in `/etc/iscsi/initiatorname.iscsi`, else `iqn.2026-11.spit:HOSTNAME`; `spit -h` shows it |

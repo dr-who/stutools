@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 3.0.2" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.3" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -186,7 +186,9 @@ another LUN. Repeatable. See ISCSI AND NVME/TCP EXAMPLES.
 Where to connect to each
 .BR \-\-target .
 PORT defaults to 3260 for iSCSI and 4420 for NVMe/TCP. Write an IPv6
-address with a port as [ADDRESS]:PORT, quoted in zsh. Repeatable.
+address with a port as [ADDRESS]:PORT, quoted in zsh. Repeatable. Without
+\-\-target, lists every iSCSI target and LUN the portals offer: a row per LUN
+with its paths, ALUA state, ID and serial.
 .TP
 .BI \-\-lun " N"
 The LUN within an iSCSI

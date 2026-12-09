@@ -162,12 +162,16 @@ fn target_paths(
     nsid: Option<u32>,
 ) -> Result<()> {
     if names.is_empty() {
-        if !portals.is_empty() {
-            return Err("--portal needs --target NAME; to list a portal's targets, use --iscsi HOST or --nvme HOST".into());
-        }
         if lun.is_some() || nsid.is_some() {
             return Err("--lun and --nsid need --target NAME and --portal HOST".into());
         }
+        // Portals alone: list every target and LUN they offer (iSCSI SendTargets on each).
+        if let Some(p) = portals.iter().find(|p| p.contains('/')) {
+            return Err(format!(
+                "--portal {p}: a portal is HOST[:PORT]; give the target name with --target"
+            ));
+        }
+        c.iscsi.extend(portals.iter().cloned());
         return Ok(());
     }
     if portals.is_empty() {
@@ -837,9 +841,12 @@ mod tests {
         .unwrap();
         assert_eq!(c.nvmeof, ["h1/nqn.2014-08.x:sub/1"]);
         assert_eq!(c.iscsi, ["h3/iqn.b"]);
+        // Portals alone list what they offer.
+        let c = run(&["--portal", "h1,h2,h3"]).unwrap().unwrap();
+        assert_eq!(c.iscsi, ["h1", "h2", "h3"]);
         for (bad, why) in [
             (&["--target", "iqn.a"][..], "--target needs --portal"),
-            (&["--portal", "h1"][..], "--portal needs --target"),
+            (&["--portal", "h1/iqn.a"][..], "a portal is HOST[:PORT]"),
             (&["--lun", "1"][..], "need --target"),
             (
                 &["--target", "nqn.2014-08.x:s", "--portal", "h", "--lun", "1"][..],

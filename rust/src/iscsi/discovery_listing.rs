@@ -1,7 +1,7 @@
-//! What `spit --iscsi HOST` prints: the targets SendTargets reports, then for each target and address
-//! spit logs in and prints a row of the LUN's details (size, block length, vendor, product, revision,
-//! serial, ALUA state, authentication and digest), or why the login was refused and what to do about
-//! it, and the command to run a workload on the first target that answered.
+//! What `spit --iscsi HOST` prints: every target the portals report (SendTargets), and for each LUN of each
+//! target one row, as a host's multipath sees it: how many of the target's addresses reach it, its size,
+//! block length, vendor, model, revision, authentication, digest, ALUA state, ID and serial. A target that
+//! refuses the login says why. Different LUNs with one ID, or paths of one LUN that disagree, fail the listing.
 
 use super::credentials::chap_from_config;
 use super::identity::{Collected, collect_luns};
@@ -10,91 +10,173 @@ use super::scsi::{self};
 use crate::columns::print_columns;
 use crate::{Result, cli::Config};
 
-/// Prints the table and the verdict. Returns an error when the paths are not one LUN.
-/// `--iscsi HOST` with no IQN: lists the targets the portal reports with SendTargets, then logs in to each
-/// at every address it gives and prints a row of what its LUN reports: size, block size, vendor,
-/// product, revision, serial, ALUA state, authentication and digest. A target that refuses the login
-/// says why. CHAP targets are logged in to with `--chap-user` and `--chap-secret-file` when given.
+/// One LUN of a target, and what each address that reached it read.
+struct Lun {
+    lun: u16,
+    paths: Vec<(String, Result<Collected>)>,
+}
+
+/// `--iscsi HOST [--iscsi HOST2 ...]` with no IQN: lists every target the portals report, merged, then logs
+/// in to each at every address and prints a row per LUN.
 pub fn discover(config: &Config) -> Result<()> {
     let initiator = config.iscsi_initiator.as_deref().unwrap_or_default();
     let secret = chap_from_config(config)?;
     let chap = secret.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
-    let mut rows = vec![DISCOVERY_COLUMNS.map(String::from).to_vec()];
-    let mut first = None;
     let mut tally = Tally::default();
-    let mut seen: Vec<Seen> = Vec::new();
+    // Every target any portal reports, with every address any of them gives, once.
+    let mut targets: Vec<(String, Vec<String>)> = Vec::new();
     for host in &config.iscsi {
-        let targets = super::send_targets::discover_targets(host, initiator, chap)?;
-        if targets.is_empty() {
+        let found = super::send_targets::discover_targets(host, initiator, chap)?;
+        if found.is_empty() {
             tally.empty_portals.push(host.clone());
         }
-        tally.targets += targets.len();
-        for target in targets {
-            for address in &target.addresses {
-                let path = Path {
-                    portal: address.clone(),
-                    target: target.target.clone(),
-                    lun: 0,
-                };
-                let blank = |lun: &str, note: String| {
-                    let mut row = vec![target.target.clone(), address.clone(), lun.to_string()];
-                    row.extend(std::iter::repeat_n(
-                        "-".to_string(),
-                        DISCOVERY_COLUMNS.len() - 4,
-                    ));
-                    row.push(note);
-                    row
-                };
-                match collect_luns(&path, initiator, chap) {
-                    Ok((login, luns)) => {
-                        tally.answered += 1;
-                        if login.chap_algorithm.is_none() {
-                            tally.open += 1;
+        for t in found {
+            match targets.iter_mut().find(|(name, _)| *name == t.target) {
+                Some((_, addresses)) => {
+                    for a in t.addresses {
+                        if !addresses.contains(&a) {
+                            addresses.push(a);
                         }
-                        for (lun, c) in luns {
-                            match c {
-                                Ok(c) => {
-                                    first.get_or_insert_with(|| {
-                                        (target.target.clone(), address.clone(), lun)
-                                    });
-                                    if !tally.luns.contains(&(target.target.clone(), lun)) {
-                                        tally.luns.push((target.target.clone(), lun));
-                                    }
-                                    let row = rows.len();
-                                    match seen
-                                        .iter_mut()
-                                        .find(|s| s.target == target.target && s.lun == lun)
-                                    {
-                                        Some(s) => s.rows.push(row),
-                                        None => seen.push(Seen {
-                                            target: target.target.clone(),
-                                            lun,
-                                            id: lun_id(&c),
-                                            serial: c.serial.clone(),
-                                            bytes: (u128::from(c.last_lba) + 1)
-                                                * u128::from(c.block_len),
-                                            block: c.block_len,
-                                            rows: vec![row],
-                                        }),
-                                    }
-                                    rows.push(discovery_row(
-                                        &Path {
-                                            lun,
-                                            ..path.clone()
-                                        },
-                                        &c,
-                                    ));
-                                }
-                                Err(e) => rows.push(blank(&lun.to_string(), refusal(&e))),
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tally.refused += 1;
-                        rows.push(blank("-", refusal(&e)));
                     }
                 }
+                None => targets.push((t.target, t.addresses)),
             }
+        }
+    }
+    tally.targets = targets.len();
+    let mut rows = vec![DISCOVERY_COLUMNS.map(String::from).to_vec()];
+    let mut seen: Vec<Seen> = Vec::new();
+    let mut differ: Vec<String> = Vec::new();
+    let mut first = None;
+    for (target, addresses) in &targets {
+        let mut luns: Vec<Lun> = Vec::new();
+        let mut refused: Vec<String> = Vec::new();
+        for address in addresses {
+            let path = Path {
+                portal: address.clone(),
+                target: target.clone(),
+                lun: 0,
+            };
+            match collect_luns(&path, initiator, chap) {
+                Ok((login, found)) => {
+                    tally.answered += 1;
+                    if login.chap_algorithm.is_none() {
+                        tally.open += 1;
+                    }
+                    for (lun, c) in found {
+                        match luns.iter_mut().find(|l| l.lun == lun) {
+                            Some(l) => l.paths.push((address.clone(), c)),
+                            None => luns.push(Lun {
+                                lun,
+                                paths: vec![(address.clone(), c)],
+                            }),
+                        }
+                    }
+                }
+                Err(e) => {
+                    tally.refused += 1;
+                    refused.push(refusal(&e));
+                }
+            }
+        }
+        let refused_note = (!refused.is_empty()).then(|| {
+            format!(
+                "{} of {} refused: {}",
+                refused.len(),
+                addresses.len(),
+                refused[0]
+            )
+        });
+        if luns.is_empty() {
+            let mut row = vec![target.clone(), "-".into()];
+            row.extend(std::iter::repeat_n(
+                "-".to_string(),
+                DISCOVERY_COLUMNS.len() - 3,
+            ));
+            row.push(refused_note.unwrap_or_else(|| "no LUNs".into()));
+            rows.push(row);
+            continue;
+        }
+        for lun in &luns {
+            let good: Vec<(&String, &Collected)> = lun
+                .paths
+                .iter()
+                .filter_map(|(a, c)| c.as_ref().ok().map(|c| (a, c)))
+                .collect();
+            let Some(&(first_address, c)) = good.first() else {
+                let mut row = vec![target.clone(), lun.lun.to_string()];
+                row.extend(std::iter::repeat_n(
+                    "-".to_string(),
+                    DISCOVERY_COLUMNS.len() - 3,
+                ));
+                let e = lun.paths.iter().find_map(|(_, c)| c.as_ref().err());
+                row.push(e.map_or_else(String::new, |e| refusal(e)));
+                rows.push(row);
+                continue;
+            };
+            let reached: Vec<&str> = good.iter().map(|(a, _)| a.as_str()).collect();
+            first.get_or_insert_with(|| (target.clone(), reached.join(","), lun.lun));
+            tally.luns += 1;
+            let mut note = refused_note.clone().unwrap_or_default();
+            let mismatched: Vec<String> = good
+                .iter()
+                .filter(|(_, other)| identity(other) != identity(c))
+                .map(|(a, other)| format!("{a} {} {}", lun_id(other), other.serial))
+                .collect();
+            if !mismatched.is_empty() {
+                note = "PATHS DIFFER".into();
+                differ.push(format!(
+                    "{target} LUN {}: {first_address} {} {}, but {}",
+                    lun.lun,
+                    lun_id(c),
+                    c.serial,
+                    mismatched.join(", ")
+                ));
+            }
+            seen.push(Seen {
+                target: target.clone(),
+                lun: lun.lun,
+                id: lun_id(c),
+                serial: c.serial.clone(),
+                bytes: (u128::from(c.last_lba) + 1) * u128::from(c.block_len),
+                block: c.block_len,
+                rows: vec![rows.len()],
+            });
+            let states = |f: &dyn Fn(&Collected) -> String| {
+                summary(good.iter().map(|(_, c)| f(c)).collect())
+            };
+            rows.push(vec![
+                target.clone(),
+                lun.lun.to_string(),
+                crate::columns::human_bytes_u128(
+                    (u128::from(c.last_lba) + 1) * u128::from(c.block_len),
+                ),
+                c.block_len.to_string(),
+                c.inquiry.vendor.clone(),
+                c.inquiry.product.clone(),
+                c.inquiry.revision.clone(),
+                format!("{}/{}", good.len(), addresses.len()),
+                states(&|c| {
+                    if c.login.chap_algorithm.is_some() {
+                        "CHAP"
+                    } else {
+                        "none"
+                    }
+                    .into()
+                }),
+                states(&|c| {
+                    if c.login.header_digest {
+                        "CRC32C"
+                    } else {
+                        "none"
+                    }
+                    .into()
+                }),
+                states(&alua),
+                lun_id(c),
+                c.serial.clone(),
+                note,
+            ]);
         }
     }
     let duplicates = duplicate_ids(&seen);
@@ -116,15 +198,22 @@ pub fn discover(config: &Config) -> Result<()> {
             tally.open, tally.answered
         ));
     }
-    if let Some((target, portal, lun)) = first {
+    if let Some((target, portals, lun)) = first {
         let lun = if lun == 0 {
             String::new()
         } else {
             format!(" --lun {lun}")
         };
         println!(
-            "# run a workload: spit --target {target} --portal {portal}{lun} -c rs0k4q32j4 -t 5"
+            "# run a workload: spit --target {target} --portal {portals}{lun} -c rs0k4q32j4 -t 5"
         );
+    }
+    let mut problems = Vec::new();
+    if !differ.is_empty() {
+        problems.push(format!(
+            "the paths of a LUN do not reach one LUN (ID, serial): {}",
+            differ.join("; ")
+        ));
     }
     if !duplicates.is_empty() {
         let each: Vec<String> = duplicates
@@ -137,13 +226,52 @@ pub fn discover(config: &Config) -> Result<()> {
                 format!("{} is reported by {}", seen[g[0]].id, luns.join(", "))
             })
             .collect();
-        return Err(format!(
-            "different LUNs report the same ID (VPD 0x83): {}. A host's multipath would take them for one \
-             device and mix their data",
+        problems.push(format!(
+            "different LUNs report the same ID (VPD 0x83): {}",
             each.join("; ")
         ));
     }
+    if !problems.is_empty() {
+        return Err(format!(
+            "{}. A host's multipath would mix up these LUNs and their data",
+            problems.join(". ")
+        ));
+    }
     Ok(())
+}
+
+/// What makes two paths' LUNs one LUN: the ID, serial, size and block length.
+fn identity(c: &Collected) -> (String, String, u64, u32) {
+    (lun_id(c), c.serial.clone(), c.last_lba, c.block_len)
+}
+
+/// The ALUA state of the port group the answering port is in, or "-".
+fn alua(c: &Collected) -> String {
+    c.own_port
+        .and_then(|port| c.groups.iter().find(|g| g.ports.contains(&port)))
+        .map(|g| scsi::state_name(g.state).to_string())
+        .unwrap_or_else(|| "-".into())
+}
+
+/// One value when every path agrees, else each value with its count, most first: "28 active/optimized, 4
+/// standby".
+fn summary(values: Vec<String>) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for v in values {
+        match counts.iter_mut().find(|(seen, _)| *seen == v) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((v, 1)),
+        }
+    }
+    if counts.len() == 1 {
+        return counts.remove(0).0;
+    }
+    counts.sort_by_key(|a| std::cmp::Reverse(a.1));
+    counts
+        .iter()
+        .map(|(v, n)| format!("{n} {v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What the discovery found, for the line under the table.
@@ -153,8 +281,8 @@ struct Tally {
     /// Logins: one per target at each address it gives, each to LUN 0.
     answered: usize,
     refused: usize,
-    /// The LUNs that answered, by target.
-    luns: Vec<(String, u16)>,
+    /// The LUNs that answered.
+    luns: usize,
     /// Logins that needed no authentication.
     open: usize,
     /// Portals that answered SendTargets with no target.
@@ -172,7 +300,7 @@ impl Tally {
             format!(
                 "{}, {}, {}: {} answered, {} refused",
                 count(self.targets, "target", "targets"),
-                count(self.luns.len(), "LUN", "LUNs"),
+                count(self.luns, "LUN", "LUNs"),
                 count(paths, "path", "paths"),
                 self.answered,
                 self.refused
@@ -194,8 +322,8 @@ impl Tally {
 
 /// The columns: the short ones first, so they line up, then the ID and serial, whose lengths vary.
 pub(super) const DISCOVERY_COLUMNS: [&str; 14] = [
-    "TARGET", "ADDRESS", "LUN", "SIZE", "BLOCK", "VENDOR", "MODEL", "REV", "ALUA", "AUTH",
-    "DIGEST", "ID", "SERIAL", "NOTE",
+    "TARGET", "LUN", "SIZE", "BLOCK", "VENDOR", "MODEL", "REV", "PATHS", "AUTH", "DIGEST", "ALUA",
+    "ID", "SERIAL", "NOTE",
 ];
 
 /// One LUN of one target as the listing saw it, for the check that different LUNs report different IDs.
@@ -207,7 +335,7 @@ struct Seen {
     serial: String,
     bytes: u128,
     block: u32,
-    /// The table rows (one per address) that show it.
+    /// The table row that shows it.
     rows: Vec<usize>,
 }
 
@@ -257,41 +385,6 @@ fn lun_id(c: &Collected) -> String {
         }
     }
     "-".into()
-}
-
-/// One row of the discovery table for a target spit logged in to.
-pub(super) fn discovery_row(path: &Path, c: &Collected) -> Vec<String> {
-    let alua = c
-        .own_port
-        .and_then(|port| c.groups.iter().find(|g| g.ports.contains(&port)))
-        .map(|g| format!("{} (group {})", scsi::state_name(g.state), g.id))
-        .unwrap_or_else(|| "-".into());
-    vec![
-        path.target.clone(),
-        path.portal.clone(),
-        path.lun.to_string(),
-        crate::columns::human_bytes_u128((u128::from(c.last_lba) + 1) * u128::from(c.block_len)),
-        c.block_len.to_string(),
-        c.inquiry.vendor.clone(),
-        c.inquiry.product.clone(),
-        c.inquiry.revision.clone(),
-        alua,
-        if c.login.chap_algorithm.is_some() {
-            "CHAP"
-        } else {
-            "none"
-        }
-        .into(),
-        if c.login.header_digest {
-            "CRC32C"
-        } else {
-            "none"
-        }
-        .into(),
-        lun_id(c),
-        c.serial.clone(),
-        String::new(),
-    ]
 }
 
 /// Why a login was refused, in a few words, with what to do about it.
@@ -364,6 +457,15 @@ mod tests {
     }
 
     #[test]
+    fn path_states_are_one_value_or_counts() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(summary(v(&["active/optimized"; 32])), "active/optimized");
+        let mut mixed = v(&["active/optimized"; 28]);
+        mixed.extend(v(&["standby"; 4]));
+        assert_eq!(summary(mixed), "28 active/optimized, 4 standby");
+    }
+
+    #[test]
     fn an_empty_listing_says_so_and_why() {
         let tally = Tally {
             empty_portals: vec!["10.0.0.9".into()],
@@ -382,12 +484,13 @@ mod tests {
             targets: 2,
             answered: 9,
             refused: 1,
+            luns: 3,
             ..Tally::default()
         };
         let (summary, notes) = tally.footer("iqn.x");
         assert_eq!(
             summary,
-            "2 targets, 0 LUNs, 10 paths: 9 answered, 1 refused"
+            "2 targets, 3 LUNs, 10 paths: 9 answered, 1 refused"
         );
         assert!(notes.is_empty());
         let one = Tally {

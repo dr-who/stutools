@@ -1,6 +1,13 @@
+stutools (3.0.3-1) unstable; urgency=medium
+
+  * The listing is a row per LUN, with its PATHS and ALUA state across them.
+  * --portal without --target lists every LUN the portals offer.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 18:00:00 +1300
+
 stutools (3.0.2-1) unstable; urgency=medium
 
-  * The listing puts ID and serial last, and fails when different LUNs report one ID.
+  * The listing fails when LUNs share one ID or a LUN's paths disagree.
   * CHAP for discovery; CHAP offers SHA3-256, SHA-256, SHA-1, then MD5.
   * Refusals say why: CHAP needed or refused, initiator or address not admitted.
 

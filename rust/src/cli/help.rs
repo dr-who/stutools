@@ -11,8 +11,9 @@ const NETWORK: &str = r#"iSCSI and NVMe/TCP: spit is the initiator; each run use
   --chap-user NAME   CHAP; the secret in $SPIT_CHAP_SECRET or --chap-secret-file
   T=iqn.2026-10.com.example:lun I=iqn.2026-11.com.example   # used below
 
-Discover:
+Discover (a row per LUN: its paths, ALUA state, ID and serial):
   spit --iscsi 10.0.0.1
+  spit --portal 10.0.0.1,10.0.0.2,10.0.0.3
   spit --nvme 10.0.0.5:8009
 
 Log in and do nothing (prints the LUN and each path's authentication):

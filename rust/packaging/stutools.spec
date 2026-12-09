@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.2
+Version:        3.0.3
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,8 +60,12 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Wed Dec 09 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.3-1
+- The listing is a row per LUN, with its PATHS and ALUA state across them.
+- --portal without --target lists every LUN the portals offer.
+
 * Wed Dec 09 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.2-1
-- The listing puts ID and serial last, and fails when different LUNs report one ID.
+- The listing fails when LUNs share one ID or a LUN's paths disagree.
 - CHAP for discovery; CHAP offers SHA3-256, SHA-256, SHA-1, then MD5.
 - Refusals say why: CHAP needed or refused, initiator or address not admitted.
 
