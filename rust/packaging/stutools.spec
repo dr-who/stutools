@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.5
+Version:        3.0.6
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,13 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.6-1
+- The listing warns of IDs made from the target name (HASHED ID).
+- Counters, zeros and short values: ID or SERIAL NOT RANDOM.
+- DUPLICATE SERIAL; NO NAA; NO SERIAL.
+- Data read through each path: DATA DIFFERS, SAME DATA (one volume, 2 IDs).
+- iscsi/faults: the ids bench lists istgt with one and two servers.
+
 * Wed Dec 09 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.5-1
 - A LUN that changes, shrinks or disappears under spit: a banner, at once.
 - Each path drop and login again is said, with why; dead paths are skipped.

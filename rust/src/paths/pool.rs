@@ -174,8 +174,9 @@ fn say_down(label: &str, why: &str) {
     }
 }
 
-/// Where `compare_paths` reads, as fractions of the LUN: its start, end and five places between.
-const SAMPLES: [(u64, u64); 7] = [(0, 1), (1, 7), (2, 7), (3, 7), (4, 7), (5, 7), (1, 1)];
+/// Where `compare_paths` and the listing read, as fractions of the LUN: its start, end and five places
+/// between.
+pub const SAMPLES: [(u64, u64); 7] = [(0, 1), (1, 7), (2, 7), (3, 7), (4, 7), (5, 7), (1, 1)];
 
 /// One request on a path, in blocks of the namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

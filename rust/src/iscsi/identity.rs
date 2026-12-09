@@ -6,6 +6,7 @@ use super::credentials::{Chap, login_with_fallback};
 use super::login::Negotiated;
 use super::path::Path;
 use super::scsi::{self, Designator, Inquiry, PortGroup};
+use super::session::Session;
 use crate::Result;
 
 /// Everything read from one path after a successful login.
@@ -20,6 +21,16 @@ pub struct Collected {
     pub groups: Vec<PortGroup>,
     /// The relative target port that answered this path, from its identifier in VPD 0x83.
     pub own_port: Option<u16>,
+    /// What the LUN holds at the sampled blocks, read by `collect_luns`; None when it could not read.
+    pub sampled: Option<Sampled>,
+}
+
+/// What a LUN holds at seven blocks spread over it (`SAMPLES`): a CRC32C of each 4 KiB read, and whether
+/// any read held more than one byte value, so LUNs that read alike only by being blank are not one volume.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sampled {
+    pub crcs: Vec<u32>,
+    pub varied: bool,
 }
 
 pub fn collect(path: &Path, initiator: &str, chap: Option<Chap<'_>>) -> Result<Collected> {
@@ -48,14 +59,39 @@ pub fn collect_luns(path: &Path, initiator: &str, chap: Option<Chap<'_>>) -> Res
             lun,
             ..path.clone()
         });
-        out.push((lun, gather(&mut session, negotiated.clone())));
+        let mut collected = gather(&mut session, negotiated.clone());
+        if let Ok(c) = collected.as_mut() {
+            c.sampled = sample(&mut session, c.last_lba, c.block_len);
+        }
+        out.push((lun, collected));
     }
     let _ = session.logout();
     Ok((negotiated, out))
 }
 
+/// Reads the sampled blocks of the LUN `session` addresses. None when a read fails (a standby path, a
+/// reservation): the listing compares only what it could read.
+fn sample(session: &mut Session, last_lba: u64, block_len: u32) -> Option<Sampled> {
+    let block = u64::from(block_len.max(1));
+    let blocks = last_lba.saturating_add(1);
+    let per = (4096 / block).clamp(1, blocks.max(1));
+    let mut lbas: Vec<u64> = crate::paths::pool::SAMPLES
+        .iter()
+        .map(|&(n, d)| (u128::from(blocks - per) * u128::from(n) / u128::from(d)) as u64)
+        .collect();
+    lbas.dedup();
+    let mut crcs = Vec::with_capacity(lbas.len());
+    let mut varied = false;
+    for lba in lbas {
+        let data = scsi::read(session, lba, per as u32, (per * block) as u32).ok()?;
+        varied |= data.iter().any(|&b| b != data[0]);
+        crcs.push(super::crc32c::crc32c(&data));
+    }
+    Some(Sampled { crcs, varied })
+}
+
 /// Reads the identity of the LUN `session` addresses.
-fn gather(session: &mut super::session::Session, negotiated: Negotiated) -> Result<Collected> {
+fn gather(session: &mut Session, negotiated: Negotiated) -> Result<Collected> {
     let inquiry = scsi::inquiry(session)?;
     let serial = scsi::serial(session)?;
     let designators = scsi::designators(session)?;
@@ -78,5 +114,6 @@ fn gather(session: &mut super::session::Session, negotiated: Negotiated) -> Resu
         block_len,
         groups,
         own_port,
+        sampled: None,
     })
 }

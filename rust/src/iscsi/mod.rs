@@ -63,6 +63,7 @@ mod login_cases;
 mod login_phase_cases;
 mod login_step;
 mod lun_access;
+mod lun_ids;
 mod media_fault_cases;
 mod mode_block_descriptors;
 mod mode_page_cases;

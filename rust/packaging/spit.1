@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 3.0.5" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.6" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -191,7 +191,12 @@ PORT defaults to 3260 for iSCSI and 4420 for NVMe/TCP. Write an IPv6
 address with a port as [ADDRESS]:PORT, quoted in zsh. Repeatable. Without
 \-\-target, lists every iSCSI target and LUN the portals offer: a row per LUN
 with its paths, multipath model (active/active, asymmetric or active/passive),
-ID and serial.
+ID and serial. Different LUNs with one ID, or paths of a LUN that disagree,
+fail the listing. NOTE warns of the rest that can mix LUNs up: DATA DIFFERS
+(paths of one LUN read different data), SAME DATA (two IDs, one volume),
+DUPLICATE SERIAL, HASHED ID (a CRC of the target name and LUN), ID or SERIAL
+NOT RANDOM (a counter, zeros, short), NO NAA, NO SERIAL. It reads 4 KiB at 7
+places of each LUN through each path.
 .TP
 .BI \-\-lun " N"
 The LUN within an iSCSI

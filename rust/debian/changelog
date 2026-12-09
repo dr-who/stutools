@@ -1,3 +1,13 @@
+stutools (3.0.6-1) unstable; urgency=medium
+
+  * The listing warns of IDs made from the target name (HASHED ID).
+  * Counters, zeros and short values: ID or SERIAL NOT RANDOM.
+  * DUPLICATE SERIAL; NO NAA; NO SERIAL.
+  * Data read through each path: DATA DIFFERS, SAME DATA (one volume, 2 IDs).
+  * iscsi/faults: the ids bench lists istgt with one and two servers.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 12:00:00 +1300
+
 stutools (3.0.5-1) unstable; urgency=medium
 
   * A LUN that changes, shrinks or disappears under spit: a banner, at once.

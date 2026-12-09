@@ -2,9 +2,11 @@
 //! target one row, as a host's multipath sees it: how many of the target's addresses reach it, its size,
 //! block length, vendor, model, revision, authentication, digest, ALUA state, ID and serial. A target that
 //! refuses the login says why. Different LUNs with one ID, or paths of one LUN that disagree, fail the listing.
+//! IDs, serials and data that could still mix LUNs up are warned of (`lun_ids`).
 
 use super::credentials::chap_from_config;
 use super::identity::{Collected, collect_luns};
+use super::lun_ids::{Seen, duplicate_ids, findings};
 use super::path::Path;
 use super::scsi::{self};
 use crate::columns::print_columns;
@@ -135,13 +137,31 @@ pub fn discover(config: &Config) -> Result<()> {
                     mismatched.join(", ")
                 ));
             }
+            // The data each path read at the sampled blocks, against the first path that read it.
+            let sampled: Vec<(&String, &super::identity::Sampled)> = good
+                .iter()
+                .filter_map(|(a, c)| c.sampled.as_ref().map(|s| (*a, s)))
+                .collect();
+            let differs = sampled.split_first().and_then(|((a, data), rest)| {
+                rest.iter()
+                    .find(|(_, other)| other.crcs != data.crcs)
+                    .map(|(b, _)| (a.to_string(), b.to_string()))
+            });
             seen.push(Seen {
                 target: target.clone(),
                 lun: lun.lun,
                 id: lun_id(c),
+                ids: c
+                    .designators
+                    .iter()
+                    .filter(|d| d.association == 0)
+                    .map(|d| (d.kind, d.value.to_lowercase()))
+                    .collect(),
                 serial: c.serial.clone(),
                 bytes: (u128::from(c.last_lba) + 1) * u128::from(c.block_len),
                 block: c.block_len,
+                sampled: sampled.first().map(|(_, s)| (*s).clone()),
+                differs,
                 rows: vec![rows.len()],
             });
             let multipath = Multipath::of(&good.iter().map(|(_, c)| *c).collect::<Vec<_>>());
@@ -200,9 +220,15 @@ pub fn discover(config: &Config) -> Result<()> {
     for group in &duplicates {
         for &k in group {
             for &row in &seen[k].rows {
-                if let Some(note) = rows[row].last_mut() {
-                    *note = "DUPLICATE ID".into();
-                }
+                add_note(&mut rows[row], "DUPLICATE ID");
+            }
+        }
+    }
+    let found = findings(&seen);
+    for (k, tags) in found.tags.iter().enumerate() {
+        for &row in &seen[k].rows {
+            for tag in tags {
+                add_note(&mut rows[row], tag);
             }
         }
     }
@@ -215,6 +241,9 @@ pub fn discover(config: &Config) -> Result<()> {
             "{} of {} logins (AUTH none above)",
             tally.open, tally.answered
         ));
+    }
+    for w in &found.warnings {
+        eprintln!("*warning* {w}");
     }
     if let Some((target, portals, lun)) = first {
         let lun = if lun == 0 {
@@ -256,6 +285,16 @@ pub fn discover(config: &Config) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Adds `tag` to a row's NOTE, after what it says already.
+fn add_note(row: &mut [String], tag: &str) {
+    if let Some(note) = row.last_mut() {
+        if !note.is_empty() {
+            note.push_str("; ");
+        }
+        note.push_str(tag);
+    }
 }
 
 /// What makes two paths' LUNs one LUN: the ID, serial, size and block length.
@@ -528,52 +567,6 @@ pub(super) const DISCOVERY_COLUMNS: [&str; 14] = [
     "NOTE",
 ];
 
-/// One LUN of one target as the listing saw it, for the check that different LUNs report different IDs.
-#[derive(Debug, Clone, PartialEq)]
-struct Seen {
-    target: String,
-    lun: u16,
-    id: String,
-    serial: String,
-    bytes: u128,
-    block: u32,
-    /// The table row that shows it.
-    rows: Vec<usize>,
-}
-
-/// The groups of LUNs that report one ID but are not one LUN: two LUN numbers of one target, or two targets
-/// whose LUNs differ in size, block size or serial. One volume exported under two target names, the same in
-/// all of these, is one LUN. A host's multipath takes LUNs with one ID for one device and mixes their data.
-fn duplicate_ids(seen: &[Seen]) -> Vec<Vec<usize>> {
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for i in 0..seen.len() {
-        for j in i + 1..seen.len() {
-            let (a, b) = (&seen[i], &seen[j]);
-            if a.id == "-" || a.id != b.id {
-                continue;
-            }
-            let different = a.target == b.target
-                || a.bytes != b.bytes
-                || a.block != b.block
-                || a.serial != b.serial;
-            if !different {
-                continue;
-            }
-            match groups.iter_mut().find(|g| seen[g[0]].id == a.id) {
-                Some(g) => {
-                    for k in [i, j] {
-                        if !g.contains(&k) {
-                            g.push(k);
-                        }
-                    }
-                }
-                None => groups.push(vec![i, j]),
-            }
-        }
-    }
-    groups
-}
-
 /// The LUN's identifier for the table: its NAA name, else EUI-64, else SCSI name, else T10 vendor ID.
 fn lun_id(c: &Collected) -> String {
     let own: Vec<_> = c
@@ -616,52 +609,6 @@ pub(super) fn refusal(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn seen(target: &str, lun: u16, id: &str, bytes: u128, serial: &str) -> Seen {
-        Seen {
-            target: target.into(),
-            lun,
-            id: id.into(),
-            serial: serial.into(),
-            bytes,
-            block: 512,
-            rows: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn different_luns_with_one_id_are_duplicates() {
-        // Five LUNs of one target, all with one ID: one group of five.
-        let five: Vec<Seen> = (0..5)
-            .map(|l| seen("t", l, "naa.1", 1 << 30 << l, &format!("s{l}")))
-            .collect();
-        assert_eq!(duplicate_ids(&five), vec![vec![0, 1, 2, 3, 4]]);
-        // Each LUN its own ID: none.
-        let fine: Vec<Seen> = (0..5)
-            .map(|l| seen("t", l, &format!("naa.{l}"), 1 << 30, "s"))
-            .collect();
-        assert!(duplicate_ids(&fine).is_empty());
-        // One volume under two target names: one LUN, not a duplicate.
-        let alias = [
-            seen("a", 0, "naa.1", 1 << 30, "s"),
-            seen("b", 0, "naa.1", 1 << 30, "s"),
-        ];
-        assert!(duplicate_ids(&alias).is_empty());
-        // Two targets, one ID, different sizes or serials: duplicates.
-        let sizes = [
-            seen("a", 0, "naa.1", 1 << 30, "s"),
-            seen("b", 0, "naa.1", 1 << 31, "s"),
-        ];
-        assert_eq!(duplicate_ids(&sizes), vec![vec![0, 1]]);
-        let serials = [
-            seen("a", 0, "naa.1", 1 << 30, "s1"),
-            seen("b", 0, "naa.1", 1 << 30, "s2"),
-        ];
-        assert_eq!(duplicate_ids(&serials), vec![vec![0, 1]]);
-        // No ID reported: nothing to compare.
-        let none = [seen("t", 0, "-", 1, "s"), seen("t", 1, "-", 1, "s")];
-        assert!(duplicate_ids(&none).is_empty());
-    }
 
     #[test]
     fn multipath_models_from_tpgs_and_port_groups() {

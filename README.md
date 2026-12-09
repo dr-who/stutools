@@ -96,6 +96,21 @@ through all its paths: every path must reach the same LUN (the same VPD 0x83
 logical unit identifiers, and the same size), or spit stops before any I/O.
 For several LUNs, run one spit per LUN.
 
+The listing fails when different LUNs report one ID, or a LUN's paths
+disagree. It warns, with a tag in NOTE, of what can still mix LUNs up in a
+host's multipath:
+
+| NOTE | Meaning |
+|---|---|
+| `DATA DIFFERS` | paths of one LUN (one ID, serial, size) read different data: two servers sharing names and IDs |
+| `SAME DATA` | two IDs read the same data: one volume under two names, or a clone |
+| `DUPLICATE SERIAL` | different LUNs report one serial |
+| `HASHED ID` | the ID is a CRC32C or CRC32 of the target name and LUN (istgt's is) |
+| `ID NOT RANDOM`, `SERIAL NOT RANDOM` | a counter (IDs a digit apart), mostly zeros, or short |
+| `NO NAA`, `NO SERIAL` | no NAA or EUI-64 ID (VPD 0x83), no serial (VPD 0x80) |
+
+It reads 4 KiB at 7 places of each LUN through each path to compare data.
+
 ```sh
 T=iqn.2026-10.com.example:lun I=iqn.2026-11.com.example
 

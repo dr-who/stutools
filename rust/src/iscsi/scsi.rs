@@ -315,7 +315,21 @@ pub fn block_cdb(opcode: u8, lba: u32, blocks: u16) -> [u8; 10] {
     [opcode, 0, l[0], l[1], l[2], l[3], 0, b[0], b[1], 0]
 }
 
-/// READ(10): `blocks` blocks from `lba`. `block_len` is the LUN's block size from READ CAPACITY.
+/// READ(10), or READ(16) past READ(10)'s reach: `blocks` blocks from `lba`, `len` bytes in all.
+pub fn read(s: &mut impl Commands, lba: u64, blocks: u32, len: u32) -> Result<Vec<u8>> {
+    let o = match (u32::try_from(lba), u16::try_from(blocks)) {
+        (Ok(l), Ok(b)) if lba + u64::from(blocks) <= 1 << 32 => {
+            command(s, &block_cdb(0x28, l, b), len)?
+        }
+        _ => command(s, &block_cdb16(0x88, lba, blocks), len)?,
+    };
+    check("READ", &o)?;
+    if o.received < len as usize {
+        return Err(format!("READ of {len} bytes returned {}", o.received));
+    }
+    Ok(o.data)
+}
+
 /// The asymmetric access state names (SPC-6 table 298: Eh offline, Fh transitioning).
 pub fn state_name(state: u8) -> &'static str {
     match state {
