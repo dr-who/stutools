@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 3.0.4" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.5" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -347,13 +347,20 @@ a random path (seeded by \-R), and
 .B fastest
 the path with the lowest recent average completion latency, once every path
 has taken a request. A path whose connection drops leaves the rotation, its
-requests are sent again on another path, and it reconnects after 3 seconds.
+requests are sent again on another path, and it reconnects after 3 seconds; a
+path down at the start is skipped and tried the same way. Each drop and each
+login again is said as it happens, with why. Every login again checks the LUN's
+ID, serial and size, and one path is checked on the side every 30 seconds: a
+LUN that changed, shrank or disappeared stops every worker at once with a
+THE LUN CHANGED UNDER SPIT banner. After a run that wrote, spit sends
+SYNCHRONIZE CACHE; a target that cannot store what it accepted fails the run.
 iSCSI waits: the TCP connect and each login answer get 15 seconds (open\-iscsi's
 login_timeout default); a command gets 3 seconds when another path can take
 it over, else 30 seconds (the Linux SCSI disk default), after which its path
-is taken down, reconnected and the command sent again; when no path has been
+is taken down, reconnected and the command sent again. A PDU that stops for 3
+seconds midway (an MTU black hole) takes its path down. When no path has been
 usable for 120 seconds (open\-iscsi's replacement_timeout default) the run
-fails, naming the last error.
+fails with THE LUN DISAPPEARED UNDER SPIT.
 .TP
 .BI \-G " SIZE or LOW-HIGH"
 Select [0,SIZE) or [LOW,HIGH), with the upper bound excluded. Bare numbers mean

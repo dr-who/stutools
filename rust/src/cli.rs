@@ -187,6 +187,11 @@ fn target_paths(
             "--portal {p}: a portal is HOST[:PORT]; give the target name with --target"
         ));
     }
+    let names: Vec<String> = names
+        .iter()
+        .map(|n| crate::iscsi::path::normalize_name(n))
+        .collect();
+    let names = names.as_slice();
     let is_nvme = |name: &str| name.starts_with("nqn.") && name.len() > 4;
     if let Some(name) = names
         .iter()

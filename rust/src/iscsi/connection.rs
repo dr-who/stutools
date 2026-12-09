@@ -33,6 +33,20 @@ impl IscsiFabric {
         }
     }
 
+    /// The LUN the first path reached, and that path: what `expecting` takes.
+    pub fn reached(&self) -> Option<(String, String)> {
+        self.first_lun.lock().ok().and_then(|l| l.clone())
+    }
+
+    /// Holds every path to `lun`, the LUN an earlier open reached (`reached`), rather than to the LUN its own
+    /// first path reaches: the workers' opens, and the check after the run, are held to the LUN the plan saw.
+    pub fn expecting(self, lun: Option<(String, String)>) -> Self {
+        Self {
+            first_lun: Mutex::new(lun),
+            ..self
+        }
+    }
+
     /// Says what spit connected to, so whoever reads the output, a person or a tool, knows exactly: a line
     /// per path with how it logged in (authentication, digests) and its ALUA state, then the LUN's details,
     /// once.
@@ -93,8 +107,11 @@ impl IscsiFabric {
     /// spit opens one LUN per run, so every path, however it is named (another portal, another target name,
     /// another LUN number), must reach the LUN the first path reached: the same VPD 0x83 designators for
     /// the logical unit (SPC-3 7.6.3). A LUN that reports none is held to the same geometry in the pool only.
-    fn same_lun(&self, path: &Path, designators: &[scsi::Designator]) -> Result<()> {
-        let ids = lun_ids(designators);
+    fn same_lun(&self, path: &Path, designators: &[scsi::Designator], serial: &str) -> Result<()> {
+        let mut ids = lun_ids(designators);
+        if !serial.is_empty() {
+            ids.push(format!("serial:{serial}"));
+        }
         if ids.is_empty() {
             return Ok(());
         }
@@ -110,9 +127,16 @@ impl IscsiFabric {
                 Ok(())
             }
             Some((seen, _)) if *seen == id => Ok(()),
+            Some((seen, there)) if *there == here => Err(format!(
+                "{here} {} from the one the run opened there: {}",
+                crate::paths::DIFFERENT_LUN,
+                identity_change(&id, seen)
+            )),
             Some((seen, there)) => Err(format!(
-                "{here} reaches a different LUN from {there} (VPD 0x83 {id}, not {seen}); \
-                 spit opens one LUN per run, so every path must reach the same LUN"
+                "{here} {} from {there}: {}; spit opens one LUN per run, so every path must reach \
+                 the same LUN",
+                crate::paths::DIFFERENT_LUN,
+                identity_change(&id, seen)
             )),
         }
     }
@@ -126,14 +150,41 @@ impl Fabric for IscsiFabric {
         format!("{} {}", path.portal, path.target)
     }
 
+    /// The IDs and serial every path is held to; the long T10 vendor ID is left out when there is another.
+    fn identity(&self) -> Option<String> {
+        let (id, _) = self.reached()?;
+        let parts: Vec<&str> = id.split(' ').collect();
+        let short = parts
+            .iter()
+            .any(|p| !p.starts_with("T10:") && !p.starts_with("serial:"));
+        Some(
+            parts
+                .into_iter()
+                .filter(|p| !(short && p.starts_with("T10:")))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
     fn open(&self, path: &Path) -> Result<(Session, Geometry)> {
         let chap = self.chap.as_ref().map(ChapSecrets::chap);
         let mut session = login_with_fallback(path, &self.initiator, chap, "CRC32C,None")?;
+        let inquiry = scsi::inquiry(&mut session)?;
+        if inquiry.qualifier == scsi::NOT_CONNECTED {
+            return Err(no_such_lun(&mut session, path));
+        }
         let designators = scsi::designators(&mut session)?;
-        self.same_lun(path, &designators)?;
+        let serial = scsi::serial(&mut session).unwrap_or_default();
+        self.same_lun(path, &designators, &serial)?;
         let (tier, alua) = access_tier(&mut session, &designators)?;
         session.access_tier = tier;
-        let (last, block_len) = scsi::capacity(&mut session)?;
+        let (last, block_len) = scsi::capacity(&mut session).map_err(|e| {
+            if e.contains("ASC 25/00") {
+                no_such_lun(&mut session, path)
+            } else {
+                e
+            }
+        })?;
         let facts = LunFacts {
             designators,
             last_lba: last,
@@ -153,6 +204,33 @@ impl Fabric for IscsiFabric {
     }
 }
 
+/// Why a path's LUN cannot be opened when the target has no such LUN, with the LUNs it has.
+fn no_such_lun(session: &mut Session, path: &Path) -> String {
+    // REPORT LUNS goes to LUN 0, which every target has; the session is not used again.
+    let lun0 = Path {
+        lun: 0,
+        ..path.clone()
+    };
+    let saved = session.lun_field();
+    session.set_lun(lun0.lun_field());
+    let reported = scsi::report_luns(session);
+    session.set_lun(saved);
+    let has = match reported {
+        Ok(luns) if !luns.is_empty() => {
+            let luns: Vec<String> = luns.iter().map(u16::to_string).collect();
+            format!("; it has LUN {}", luns.join(", "))
+        }
+        _ => String::new(),
+    };
+    format!(
+        "{} {}: {} {}{has} (--lun picks one)",
+        path.portal,
+        path.target,
+        crate::paths::LUN_GONE,
+        path.lun
+    )
+}
+
 /// What spit learned of the LUN on connecting, for the lines it prints.
 struct LunFacts {
     designators: Vec<scsi::Designator>,
@@ -162,6 +240,63 @@ struct LunFacts {
 }
 
 /// The LUN's own identifiers in VPD 0x83 (association 0), as `naa:...`, sorted.
+/// What differs between two LUN identities ("NAA:… T10:… serial:…"), in words: "serial 10000002, not
+/// 10000001; T10 'FreeBSD iSCSI DISK 10000002', not 'FreeBSD iSCSI DISK 10000001' (the same NAA)".
+fn identity_change(found: &str, expected: &str) -> String {
+    let split = |s: &str| -> Vec<(String, String)> {
+        s.split(' ')
+            .filter_map(|t| t.split_once(':'))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let (now, was) = (split(found), split(expected));
+    let mut kinds: Vec<&str> = Vec::new();
+    for (k, _) in now.iter().chain(&was) {
+        if !kinds.contains(&k.as_str()) {
+            kinds.push(k);
+        }
+    }
+    let value = |ids: &[(String, String)], kind: &str| {
+        ids.iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, v)| shown(kind, v))
+    };
+    let (mut changed, mut same) = (Vec::new(), Vec::new());
+    for kind in kinds {
+        match (value(&now, kind), value(&was, kind)) {
+            (Some(a), Some(b)) if a == b => same.push(kind),
+            (Some(a), Some(b)) => changed.push(format!("{kind} {a}, not {b}")),
+            (Some(a), None) => changed.push(format!("{kind} {a}, where it had none")),
+            (None, Some(b)) => changed.push(format!("no {kind}, where it had {b}")),
+            (None, None) => {}
+        }
+    }
+    let mut said = changed.join("; ");
+    if !same.is_empty() {
+        said.push_str(&format!(" (the same {})", same.join(", ")));
+    }
+    said
+}
+
+/// A T10 vendor ID is hex of ASCII text: shown as the text when it is printable.
+fn shown(kind: &str, value: &str) -> String {
+    if kind == "T10" && value.len().is_multiple_of(2) {
+        let bytes: Option<Vec<u8>> = (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).ok())
+            .collect();
+        if let Some(text) = bytes.and_then(|b| String::from_utf8(b).ok())
+            && text.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+        {
+            return format!(
+                "'{}'",
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
+    value.to_string()
+}
+
 fn lun_ids(designators: &[scsi::Designator]) -> Vec<String> {
     let mut ids: Vec<String> = designators
         .iter()
@@ -250,18 +385,67 @@ impl Transport for Session {
     }
 
     fn failure(&self, io: Io, done: &Done) -> String {
-        let op = if io.write { "WRITE(10)" } else { "READ(10)" };
-        scsi::check_status(op, done.status, &done.sense[..done.sense_len]).unwrap_err()
+        let op = format!(
+            "{} of {} block{} at LBA {}",
+            if io.write { "WRITE(10)" } else { "READ(10)" },
+            io.blocks,
+            if io.blocks == 1 { "" } else { "s" },
+            io.lba
+        );
+        scsi::check_status(&op, done.status, &done.sense[..done.sense_len]).unwrap_err()
     }
 
     fn unavailable(&self, done: &Done) -> String {
         format!("ASC {:02x}/{:02x}", done.sense[12], done.sense[13])
+    }
+
+    fn changed(&self, done: &Done) -> bool {
+        let (key, _, _) = super::cases::sense(&done.sense[..done.sense_len]);
+        done.status == super::ops::CHECK_CONDITION && key == scsi::UNIT_ATTENTION
+    }
+
+    fn flush(&mut self) -> Result<bool> {
+        let out = self.command(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, None)?;
+        let (key, asc, _) = super::cases::sense(&out.sense);
+        // ILLEGAL REQUEST, INVALID COMMAND OPERATION CODE: no SYNCHRONIZE CACHE here.
+        if out.status == super::ops::CHECK_CONDITION && key == 0x5 && asc == 0x20 {
+            return Ok(false);
+        }
+        scsi::check("SYNCHRONIZE CACHE(10)", &out)?;
+        Ok(true)
+    }
+
+    fn gone(&self, done: &Done) -> bool {
+        let (_, asc, _) = super::cases::sense(&done.sense[..done.sense_len]);
+        // LOGICAL UNIT NOT SUPPORTED, MEDIUM NOT PRESENT.
+        done.status == super::ops::CHECK_CONDITION && matches!(asc, 0x25 | 0x3a)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_identity_is_said_in_words() {
+        let t10 = |n: char| {
+            format!("FreeBSD iSCSI DISK      1000000{n}")
+                .bytes()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let was = format!("NAA:30000000bb49ac1e T10:{} serial:10000001", t10('1'));
+        let now = format!("NAA:30000000bb49ac1e T10:{} serial:10000002", t10('2'));
+        assert_eq!(
+            identity_change(&now, &was),
+            "T10 'FreeBSD iSCSI DISK 10000002', not 'FreeBSD iSCSI DISK 10000001'; serial 10000002, \
+             not 10000001 (the same NAA)"
+        );
+        assert_eq!(
+            identity_change("NAA:1", "NAA:2 serial:9"),
+            "NAA 1, not 2; no serial, where it had 9"
+        );
+    }
 
     fn lun(value: &str) -> Vec<scsi::Designator> {
         vec![
@@ -289,24 +473,33 @@ mod tests {
         };
         assert!(
             fabric
-                .same_lun(&path("h1", "iqn.a", 0), &lun("6001"))
+                .same_lun(&path("h1", "iqn.a", 0), &lun("6001"), "S1")
                 .is_ok()
         );
         // Another portal and another target name, same LUN: accepted.
         assert!(
             fabric
-                .same_lun(&path("h2", "iqn.b", 0), &lun("6001"))
+                .same_lun(&path("h2", "iqn.b", 0), &lun("6001"), "S1")
                 .is_ok()
         );
-        // A LUN that reports no logical unit designator is left to the geometry check.
-        assert!(fabric.same_lun(&path("h3", "iqn.a", 0), &[]).is_ok());
+        // A LUN that reports neither designator nor serial is left to the geometry check.
+        assert!(fabric.same_lun(&path("h3", "iqn.a", 0), &[], "").is_ok());
         let e = fabric
-            .same_lun(&path("h1", "iqn.a", 1), &lun("6002"))
+            .same_lun(&path("h1", "iqn.a", 1), &lun("6002"), "S2")
             .unwrap_err();
         assert!(
             e.contains("h1/iqn.a/1 reaches a different LUN from h1/iqn.a/0"),
             "{e}"
         );
-        assert!(e.contains("NAA:6002") && e.contains("NAA:6001"), "{e}");
+        assert!(e.contains("NAA 6002, not 6001; serial S2, not S1"), "{e}");
+        // One ID but another serial: not the same LUN.
+        let e = fabric
+            .same_lun(&path("h4", "iqn.a", 0), &lun("6001"), "S9")
+            .unwrap_err();
+        assert!(
+            e.contains(crate::paths::DIFFERENT_LUN)
+                && e.contains("serial S9, not S1 (the same NAA)"),
+            "{e}"
+        );
     }
 }

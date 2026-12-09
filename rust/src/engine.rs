@@ -26,6 +26,10 @@ struct PathPlan {
     paths: Vec<PathSpec>,
     initiator: String,
     chap: Option<crate::iscsi::credentials::ChapSecrets>,
+    /// The LUN the plan's open reached (its identity, and the path), which every later open is held to.
+    lun: Option<(String, String)>,
+    /// The LUN's size and block length as the plan saw them.
+    geometry: (u64, u32),
     hostid: [u8; 16],
     policy: Policy,
 }
@@ -390,8 +394,34 @@ pub fn run(c: Config) -> Result<Summary> {
         "using {:.3} GiB RAM for positions",
         position_bytes as f64 / 1073741824.
     );
+    let mut after: Vec<PathPlan> = Vec::new();
+    for plan in plans.iter().filter_map(|p| p.paths.as_ref()) {
+        if !after.iter().any(|a| a.paths == plan.paths) {
+            after.push(plan.clone());
+        }
+    }
     let outcomes = execute_plans(plans, c.interval)?;
-    let (total, error) = aggregate(outcomes, &labels)?;
+    let (total, mut errors) = aggregate(outcomes, &labels)?;
+    // After an alarm the LUN is known to have changed or gone: checking again would only say it twice.
+    let wrote = total.writes > 0;
+    for plan in after.iter().filter(|_| !crate::paths::alarmed()) {
+        match check_after(plan, c.seed, wrote) {
+            Ok((said, None)) => println!("# after the run: {said}"),
+            Ok((said, Some(lost))) => {
+                println!("# after the run: {said}");
+                errors.push(lost);
+            }
+            Err(e) if crate::paths::alarm_headline(&e).is_some() => {
+                errors.push(format!("after the run: {e}"))
+            }
+            Err(e) => eprintln!("*warning* after the run, spit could not check the paths: {e}"),
+        }
+    }
+    // Each error is said once: all but the last here, the last by main as the run's error.
+    let error = errors.pop();
+    for e in errors {
+        eprintln!("*error* {e}");
+    }
     let summary = report(&c, total, error);
     crate::paths::print_totals();
     summary
@@ -475,14 +505,75 @@ fn check_targets(c: &Config, specs: Vec<Target>, records: &[Request]) -> Result<
 }
 
 /// A target that passed validation, with the byte range the run may use.
+/// The LUN a probe open reached (its identity and the path that reached it), and its size and block length.
+type Reached = (Option<(String, String)>, (u64, u32));
+
 struct Checked {
     target: Target,
+    /// For a target reached over paths: the LUN the probe open reached, and its geometry.
+    reached: Option<Reached>,
     lo: u64,
     hi: u64,
     create: bool,
     actual: Option<u64>,
     regular: bool,
     write: bool,
+}
+
+/// After the run, logs in to every path again and checks that each still reaches the LUN the plan saw, at its
+/// size: a LUN that changed or disappeared during the run, without a word, is the alarm.
+fn check_after(plan: &PathPlan, seed: u64, wrote: bool) -> Result<(String, Option<String>)> {
+    let chap = plan.chap.as_ref().map(|c| c.chap());
+    let mut pool = open_paths(
+        &plan.paths,
+        IscsiFabric::new(&plan.initiator, chap).expecting(plan.lun.clone()),
+        NvmeFabric::new(crate::nvme::DEFAULT_HOSTNQN, plan.hostid),
+        plan.policy,
+        seed,
+    )
+    .map_err(|e| match crate::paths::alarm_headline(&e) {
+        Some(headline) => crate::paths::alarm(headline, std::slice::from_ref(&e)),
+        None => e,
+    })?;
+    let found = (pool.capacity_bytes(), pool.block_len());
+    if found != plan.geometry {
+        return Err(crate::paths::alarm(
+            crate::paths::pool::RESIZED,
+            &[
+                format!("after the run: {} bytes in blocks of {}", found.0, found.1),
+                format!(
+                    "the run opened {} bytes in blocks of {}",
+                    plan.geometry.0, plan.geometry.1
+                ),
+            ],
+        ));
+    }
+    let up = pool.open_count();
+    let mut said = format!(
+        "{up} of {} still reach the same LUN (ID, serial, size)",
+        crate::columns::count(plan.paths.len(), "path", "paths"),
+    );
+    // A target that accepted writes into a cache it cannot store (a failing disk under it) says so only
+    // here, as a host's fsync would find out.
+    let lost = match (wrote, pool.flush()) {
+        (false, _) => None,
+        (true, Ok((_, true))) => {
+            said.push_str("; the target says every write is stored (SYNCHRONIZE CACHE)");
+            None
+        }
+        (true, Ok((label, false))) => {
+            said.push_str(&format!(
+                "; {label} does not support SYNCHRONIZE CACHE, so whether the writes are stored is \
+                 not known"
+            ));
+            None
+        }
+        (true, Err(e)) => Some(format!(
+            "after the run, SYNCHRONIZE CACHE failed: {e}. The target accepted writes it could not \
+             store: data this run wrote may be lost"
+        )),
+    };
+    Ok((said, lost))
 }
 
 /// Sizes the paths of a target with a probe open, then checks the workload against the LUN.
@@ -509,7 +600,16 @@ fn check_paths(c: &Config, target: Target, records: &[Request]) -> Result<Checke
         c.path_policy,
         c.seed,
     )?;
+    let mut probe = probe;
+    let compared = probe.compare_paths()?;
+    if !compared.is_empty() {
+        println!("# same storage on every path: {compared}");
+    }
     let capacity = probe.capacity_bytes();
+    let reached = Some((
+        probe.fabric().iscsi.reached(),
+        (capacity, probe.block_len()),
+    ));
     let (lo, hi) = c.range.unwrap_or((0, capacity));
     if lo >= hi {
         return Err("empty range".into());
@@ -531,6 +631,7 @@ fn check_paths(c: &Config, target: Target, records: &[Request]) -> Result<Checke
     }
     Ok(Checked {
         target,
+        reached,
         lo,
         hi,
         create: false,
@@ -597,6 +698,7 @@ fn check_target(c: &Config, target: Target, records: &[Request]) -> Result<Check
         check_job(path, sector, w, *index, lo, hi, records, c.backend)?;
     }
     Ok(Checked {
+        reached: None,
         target,
         lo,
         hi,
@@ -730,6 +832,7 @@ fn build_plans(
     let iscsi_chap = credentials::chap_from_config(c)?;
     for Checked {
         target,
+        reached,
         lo,
         hi,
         create,
@@ -749,10 +852,13 @@ fn build_plans(
         } else {
             [0; 16]
         };
+        let (lun, geometry) = reached.clone().unwrap_or((None, (0, 0)));
         let paths = (!target.paths.is_empty()).then(|| PathPlan {
             paths: target.paths.clone(),
             initiator: c.iscsi_initiator.clone().unwrap_or_default(),
             chap: iscsi_chap.clone(),
+            lun,
+            geometry,
             hostid,
             policy: c.path_policy,
         });
@@ -768,7 +874,11 @@ fn build_plans(
         };
         for (w, index) in &target.jobs {
             let (start, end) = worker_range(w, *index, lo, hi, !records.is_empty())?;
-            labels.push(path.clone());
+            labels.push(if target.paths.is_empty() {
+                path.clone()
+            } else {
+                paths_label(&target.paths)
+            });
             plans.push(Plan {
                 record_latency: c.latency_out.is_some(),
                 file: match &file {
@@ -920,9 +1030,10 @@ fn execute_plans(
 fn aggregate(
     outcomes: Vec<std::result::Result<Outcome, tokio::task::JoinError>>,
     labels: &[PathBuf],
-) -> Result<(Stats, Option<String>)> {
+) -> Result<(Stats, Vec<String>)> {
     let mut total = Stats::default();
-    let mut error = None;
+    // Each distinct error and the workers that hit it.
+    let mut errors: Vec<(String, Vec<usize>)> = Vec::new();
     for (index, result) in outcomes.into_iter().enumerate() {
         let out = result.map_err(|e| e.to_string())?;
         let s = out.stats;
@@ -956,21 +1067,61 @@ fn aggregate(
         a.seconds = a.seconds.max(b.seconds);
         a.stopped += b.stopped;
         a.skipped += b.skipped;
+        let mut add = |e: String| match errors.iter_mut().find(|(x, _)| *x == e) {
+            Some((_, workers)) => workers.push(index + 1),
+            None => errors.push((e, vec![index + 1])),
+        };
         if let Some(e) = out.error {
-            let context = format!(
-                "worker {} target {}: {e}",
-                index + 1,
-                labels[index].display()
-            );
-            eprintln!("*error* {context}");
-            error = Some(context);
+            add(format!("target {}: {e}", labels[index].display()));
         }
         if out.retained {
-            eprintln!("*error* buffers retained until process exit");
-            error = Some("I/O cleanup failed; buffers retained".into());
+            add("I/O cleanup failed: buffers retained until process exit".into());
         }
     }
-    Ok((total, error))
+    let errors = errors
+        .into_iter()
+        .map(|(e, workers)| format!("{} {e}", workers_named(&workers)))
+        .collect();
+    Ok((total, errors))
+}
+
+/// What a worker over paths is said to run against: the iSCSI target and LUN, or the NVMe subsystem.
+fn paths_label(paths: &[PathSpec]) -> PathBuf {
+    match paths.first() {
+        Some(PathSpec::Iscsi(p)) => format!("{} LUN {}", p.target, p.lun).into(),
+        Some(PathSpec::Nvmeof(p)) => match p.nsid {
+            Some(n) => format!("{} namespace {n}", p.subnqn).into(),
+            None => p.subnqn.clone().into(),
+        },
+        None => "paths".into(),
+    }
+}
+
+/// "worker 3", "workers 1-4", "workers 1, 3, 5-8".
+fn workers_named(workers: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &w in workers {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == w => *last = w,
+            _ => runs.push((w, w)),
+        }
+    }
+    let named: Vec<String> = runs
+        .iter()
+        .map(|&(a, b)| {
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a}-{b}")
+            }
+        })
+        .collect();
+    let word = if workers.len() == 1 {
+        "worker"
+    } else {
+        "workers"
+    };
+    format!("{word} {}", named.join(", "))
 }
 
 /// Prints the summary lines, applies the pass/fail checks, and writes the latency file.
@@ -1040,9 +1191,17 @@ fn report(c: &Config, total: Stats, mut error: Option<String>) -> Result<Summary
             eprintln!("*error* verification mismatch: wrong contents at offset {offset}");
         }
         if total.incorrect > 0 {
+            // Most of what was written gone at once is not a bad block: the data behind the LUN changed.
+            let most = total.incorrect * 2 > total.verified.max(1);
             return Err(format!(
-                "verification mismatch: {} blocks had wrong contents",
-                total.incorrect
+                "verification mismatch: {} blocks had wrong contents{}",
+                total.incorrect,
+                if most {
+                    " (most of those checked): the data behind the LUN changed under spit (another \
+                     volume behind the same IDs, a snapshot restored, or a second writer)"
+                } else {
+                    ""
+                }
             ));
         }
     }
@@ -1490,7 +1649,7 @@ impl Run {
                 let chap = plan.chap.as_ref().map(|c| c.chap());
                 let connection = open_paths(
                     &plan.paths,
-                    IscsiFabric::new(&plan.initiator, chap),
+                    IscsiFabric::new(&plan.initiator, chap).expecting(plan.lun.clone()),
                     NvmeFabric::new(crate::nvme::DEFAULT_HOSTNQN, plan.hostid),
                     plan.policy,
                     p.seed,
@@ -2029,5 +2188,18 @@ impl Run {
             error: self.error,
             retained,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn workers_are_named_in_runs() {
+        assert_eq!(super::workers_named(&[3]), "worker 3");
+        assert_eq!(super::workers_named(&[1, 2, 3, 4]), "workers 1-4");
+        assert_eq!(
+            super::workers_named(&[1, 3, 5, 6, 7, 8]),
+            "workers 1, 3, 5-8"
+        );
     }
 }

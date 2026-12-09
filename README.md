@@ -133,13 +133,25 @@ With `-c`, requests go to the paths in the best ALUA state (optimized, else
 non-optimized, never standby) by `--policy`: `rr` round robin (the default),
 `rrr` reverse round robin, `random` (seeded by `-R`), or `fastest` (the lowest
 recent average latency). A path whose connection drops leaves the rotation,
-its requests are sent again on another path, and it reconnects after 3 s.
+its requests are sent again on another path, and it reconnects after 3 s; a
+path down at the start is skipped and tried the same way. Each drop and each
+login again is said as it happens, with why (the target closed the connection
+or logged spit out, a command had no answer, a digest failed). Every login again
+checks the LUN's ID, serial and size, and one path is checked on the side every
+30 s: a LUN that changed, shrank or disappeared stops every worker at once with
+a `THE LUN CHANGED UNDER SPIT` banner. After a run that wrote, spit sends
+SYNCHRONIZE CACHE; a target that cannot store what it accepted fails the run.
 
 spit waits 15 s for a TCP connect and for each login answer (open-iscsi's
 `login_timeout`). A command gets 3 s when another path can take it over, else
 30 s (the Linux SCSI disk default); then its path is reconnected and the command
-sent again. If no path has been usable for 120 s (open-iscsi's
-`replacement_timeout`), the run fails and names the last error.
+sent again. A PDU that stops for 3 s midway (an MTU black hole) takes its path
+down. If no path has been usable for 120 s (open-iscsi's
+`replacement_timeout`), the run fails with `THE LUN DISAPPEARED UNDER SPIT`.
+
+```
+sh rust/iscsi/faults/run.sh     # spit against istgt with each fault injected
+```
 
 `-v` reads back every block written once the workload ends, as C spit does, and
 fails the run on a wrong block. Ctrl-C ends the workload and the check still

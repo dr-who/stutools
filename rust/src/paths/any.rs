@@ -11,7 +11,7 @@ use crate::nvme::session::{NvmeFabric, NvmePath, NvmeSession};
 use crate::paths::Policy;
 
 /// One path as the user named it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum PathSpec {
     Iscsi(IscsiPath),
     Nvmeof(NvmePath),
@@ -52,6 +52,10 @@ impl Fabric for PathFabric {
             PathSpec::Iscsi(p) => self.iscsi.label(p),
             PathSpec::Nvmeof(p) => self.nvme.label(p),
         }
+    }
+
+    fn identity(&self) -> Option<String> {
+        self.iscsi.identity()
     }
 
     fn open(&self, path: &PathSpec) -> Result<(AnySession, Geometry)> {
@@ -152,6 +156,27 @@ impl Transport for AnySession {
         match self {
             AnySession::Iscsi(s) => Transport::unavailable(s, done),
             AnySession::Nvmeof(s) => Transport::unavailable(s, done),
+        }
+    }
+
+    fn changed(&self, done: &Done) -> bool {
+        match self {
+            AnySession::Iscsi(s) => Transport::changed(s, done),
+            AnySession::Nvmeof(s) => Transport::changed(s, done),
+        }
+    }
+
+    fn flush(&mut self) -> Result<bool> {
+        match self {
+            AnySession::Iscsi(s) => Transport::flush(s),
+            AnySession::Nvmeof(s) => Transport::flush(s),
+        }
+    }
+
+    fn gone(&self, done: &Done) -> bool {
+        match self {
+            AnySession::Iscsi(s) => Transport::gone(s, done),
+            AnySession::Nvmeof(s) => Transport::gone(s, done),
         }
     }
 }

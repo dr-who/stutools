@@ -5,7 +5,7 @@ use crate::Result;
 
 const LOGIN_REQUEST: u8 = 0x03;
 const LOGIN_RESPONSE: u8 = 0x23;
-const LOGOUT_REQUEST: u8 = 0x06;
+pub const LOGOUT_REQUEST: u8 = 0x06;
 const LOGOUT_RESPONSE: u8 = 0x26;
 pub const NOP_OUT: u8 = 0x00;
 /// Text Request and Text Response: the key=value exchange of discovery (SendTargets).
@@ -21,6 +21,8 @@ pub const R2T: u8 = 0x31;
 pub const TASK_MANAGEMENT_REQUEST: u8 = 0x02;
 pub const TASK_MANAGEMENT_RESPONSE: u8 = 0x22;
 pub const REJECT: u8 = 0x3f;
+/// The target's Async Message (RFC 7143 11.9).
+pub const ASYNC_MESSAGE: u8 = 0x32;
 /// Task management functions (RFC 7143 11.5.1).
 pub const TMF_ABORT_TASK: u8 = 1;
 pub const TMF_ABORT_TASK_SET: u8 = 2;

@@ -11,7 +11,10 @@ pub mod wait;
 
 pub use any::{MultiPool, PathSpec, open_paths};
 pub use lanes::Policy;
-pub use pool::{Done, Fabric, Geometry, Io, Pool, SENSE_CAPACITY, Transport};
+pub use pool::{
+    DIFFERENT_LUN, Done, Fabric, Geometry, Io, LUN_GONE, Pool, SENSE_CAPACITY, Transport, alarm,
+    alarm_headline, alarmed,
+};
 pub use stats::{print_totals, set_dump};
 
 /// Expands `TARGET,N` into N copies of the target, one per connection. A target without a count is one

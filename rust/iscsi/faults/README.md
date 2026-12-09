@@ -1,0 +1,25 @@
+# Fault benches
+
+spit against istgt with faults injected while it runs. Needs Docker with privileged containers.
+
+    sh iscsi/faults/run.sh            # every bench, in parallel: ~4 min
+    sh iscsi/faults/run.sh dm proxy   # some
+    less iscsi/faults/out/faults-dm.txt
+
+| bench | faults |
+|---|---|
+| reconnect | a path's server dies and comes back: the same; another LU under the same name; smaller; without the target. Four workers. A LUN reset. The 30 s side check. A reservation held by another initiator |
+| nopath | the only path dies: back after 37 s; gone for good |
+| dm | bad sectors, and a disk that fails for 3 s, under the target (device-mapper `linear`/`error` tables swapped live): reads, writes |
+| net | netem on one path: 20 ms delay; every packet lost for 42 s; 0.1% corrupt; an MTU black hole (packets of 2 KiB and more dropped) |
+| proxy | `faultproxy.py` in front of the target: it logs spit out (Async Message 1), drops the connection (2), sends a SCSI event (0), closes the connection, flips a data byte, stops answering, refuses logins |
+
+What spit does:
+
+| fault | spit |
+|---|---|
+| a path drops (closed, logged out, stalled, damaged data, MTU) | `*warning* … dropped: <why>`; its commands go to the other paths; it logs in again every 3 s; `*note* … logged in again after N s: the same LUN (ID, serial), the same size` |
+| a path comes back to another LUN, smaller, or without the target | the `THE LUN CHANGED` / `CHANGED SIZE` / `DISAPPEARED UNDER SPIT` banner, at once; every worker stops |
+| no path for 120 s | `*warning*` at once, the `DISAPPEARED` banner at 120 s |
+| a failed read or write | `*error* READ(10) of N blocks at LBA L: <status in words>`; the check after the run says whether the LUN is still the same |
+| writes the target cannot store | `*error* after the run, SYNCHRONIZE CACHE failed … data this run wrote may be lost` |

@@ -20,6 +20,8 @@ use crate::io::{AsyncIo, Failure, Next, Request, StreamCtx};
 const RECONNECT_AFTER: Duration = Duration::from_secs(3);
 /// How often a waiting pool checks for a reconnect.
 const RECONNECT_POLL: Duration = Duration::from_millis(20);
+/// How long a wait on busy paths may last while a path is down: how soon a path back is taken up.
+const PENDING_WAKE: Duration = Duration::from_millis(250);
 /// How long a command may wait on a path before the pool takes that path down and re-sends its commands
 /// on another path. Applies only while another usable path exists, so a single path is never dropped for
 /// being slow. A silently dropped path otherwise holds its commands for the whole session timeout while
@@ -40,6 +42,140 @@ pub struct Geometry {
     pub block_len: u32,
     pub capacity_bytes: u64,
 }
+
+/// What a fabric's error says when a path reaches a different LUN or namespace from the run's first path. A
+/// reconnect that says it stops the run: the device changed under spit.
+pub const DIFFERENT_LUN: &str = "reaches a different LUN";
+/// What a fabric's error says when the target no longer has the LUN.
+pub const LUN_GONE: &str = "the target has no LUN";
+/// What a login refused because the target name is unknown says (RFC 7143 status 0203).
+pub const TARGET_GONE: &str = "target not found";
+
+/// How often a running pool logs in to one of its paths on the side to check that the LUN is still the one
+/// the run opened, for a target that changes it without a word (no error, no UNIT ATTENTION).
+const RECHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// The alarm's headlines.
+pub const CHANGED: &str = "THE LUN CHANGED UNDER SPIT";
+pub const RESIZED: &str = "THE LUN CHANGED SIZE UNDER SPIT";
+pub const DISAPPEARED: &str = "THE LUN DISAPPEARED UNDER SPIT";
+
+/// Says on stderr, at once and unmissably, that the LUN changed or disappeared under spit, and returns the
+/// one-line error the run stops with. Said once per process, however many workers see it.
+pub fn alarm(headline: &str, details: &[String]) -> String {
+    let line = format!("{headline}: {}", details.join("; "));
+    if ALARM.set(line.clone()).is_ok() {
+        let rule = format!("*error* {}", "!".repeat(70));
+        eprintln!("{rule}");
+        eprintln!("*error* {headline}");
+        for d in details {
+            for (i, line) in wrapped(d, 92).iter().enumerate() {
+                eprintln!("*error* {}{line}", if i == 0 { "  " } else { "    " });
+            }
+        }
+        eprintln!("*error* spit stops at once: every worker, and no more I/O to the LUN");
+        eprintln!("{rule}");
+    }
+    line
+}
+
+/// Whether this worker should say `event` (a drop, a login again) about a path: each is said once, by the
+/// first worker that sees it, not again by every worker's own connection to the path within EVENT_WINDOW.
+fn first_to_say(event: &str, label: &str) -> bool {
+    const EVENT_WINDOW: Duration = Duration::from_secs(5);
+    static SAID: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+    let key = format!("{event} {label}");
+    let Ok(mut said) = SAID.lock() else {
+        return true;
+    };
+    said.retain(|(_, at)| at.elapsed() < EVENT_WINDOW);
+    if said.iter().any(|(k, _)| *k == key) {
+        return false;
+    }
+    said.push((key, Instant::now()));
+    true
+}
+
+/// The first alarm said: every pool stops on it, not only the one that saw the change.
+static ALARM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Whether the LUN changed or disappeared during the run (`alarm`).
+pub fn alarmed() -> bool {
+    ALARM.get().is_some()
+}
+
+/// The side check is one per process, not one per worker: the seconds (since the first pool asked) of the
+/// last one begun, and whether its first result was said.
+static RECHECK_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECHECK_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this pool runs the next side check: true for one pool every RECHECK_EVERY.
+fn claim_recheck() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_secs() + RECHECK_EVERY.as_secs();
+    let last = RECHECK_LAST.load(Relaxed);
+    now >= last + RECHECK_EVERY.as_secs()
+        && RECHECK_LAST
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_ok()
+}
+
+/// `text` in lines of at most `width` characters, broken at spaces.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split(' ') {
+        let line = lines.last_mut().expect("one line at least");
+        if !line.is_empty() && line.len() + 1 + word.len() > width {
+            lines.push(word.to_string());
+        } else {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+    }
+    lines
+}
+
+/// The alarm a failed login calls for: a different LUN, or one that is gone. None: an ordinary failure (no
+/// answer, a refused connection), which the path's reconnects ride out.
+pub fn alarm_for(label: &str, e: &str) -> Option<String> {
+    alarm_headline(e).map(|headline| alarm(headline, &[format!("{label}: {e}")]))
+}
+
+/// Which alarm a failed login calls for, if any (`alarm_for`), without saying it.
+pub fn alarm_headline(e: &str) -> Option<&'static str> {
+    if e.contains(DIFFERENT_LUN) {
+        Some(CHANGED)
+    } else if e.contains(LUN_GONE) || e.contains(TARGET_GONE) {
+        Some(DISAPPEARED)
+    } else {
+        None
+    }
+}
+
+/// How many times in a row a path whose login just checked the LUN may answer UNIT ATTENTION before the
+/// run stops: a fresh session's first commands can carry the target's reset notices, but not forever.
+const ATTENTIONS_AFTER_LOGIN: u8 = 8;
+
+/// Says, once per path and run, that a path could not be opened and is tried again in the background. The
+/// engine opens the paths more than once (to plan, then in each worker).
+fn say_down(label: &str, why: &str) {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|l| l == label) {
+        eprintln!(
+            "*warning* {label} is down ({why}); spit goes on over the other paths and tries it again \
+             every {} s",
+            RECONNECT_AFTER.as_secs()
+        );
+        said.push(label.to_string());
+    }
+}
+
+/// Where `compare_paths` reads, as fractions of the LUN: its start, end and five places between.
+const SAMPLES: [(u64, u64); 7] = [(0, 1), (1, 7), (2, 7), (3, 7), (4, 7), (5, 7), (1, 1)];
 
 /// One request on a path, in blocks of the namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +241,24 @@ pub trait Transport {
     fn failure(&self, io: Io, done: &Done) -> String;
     /// Describes why a path reported that it cannot serve I/O.
     fn unavailable(&self, done: &Done) -> String;
+    /// Whether a command that failed says the device may have changed since the path opened (a SCSI UNIT
+    /// ATTENTION: a reset, new capacity, new LUN inventory or INQUIRY data). The command was not run; the
+    /// pool logs in to the path again, which checks the LUN, before more I/O on it.
+    fn changed(&self, done: &Done) -> bool {
+        let _ = done;
+        false
+    }
+    /// Asks the target to store every write it has accepted (SCSI SYNCHRONIZE CACHE), with nothing in
+    /// flight. Ok(false) when the target does not support it.
+    fn flush(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Whether a command that failed says the LUN is no longer there (SCSI: LOGICAL UNIT NOT SUPPORTED,
+    /// MEDIUM NOT PRESENT).
+    fn gone(&self, done: &Done) -> bool {
+        let _ = done;
+        false
+    }
 }
 
 /// How a transport opens a path. `Path` names one target path; `Session` is what it opens.
@@ -115,6 +269,11 @@ pub trait Fabric: Send + Sync + 'static {
     fn label(&self, path: &Self::Path) -> String;
     /// Connects one path and returns its session and the namespace's geometry.
     fn open(&self, path: &Self::Path) -> Result<(Self::Session, Geometry)>;
+    /// The identity every path is held to (the LUN's IDs and serial), for the lines that say a path still
+    /// reaches it.
+    fn identity(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A reconnect's result, moved from its thread. A session is built on that thread and moved back whole with
@@ -168,18 +327,57 @@ pub struct Pool<F: Fabric> {
     stats: Vec<PathStats>,
     /// Paths taken out of rotation, with the reason. Reported when the pool closes.
     failed: Vec<(usize, String)>,
+    /// Per path: the UNIT ATTENTIONs since its login checked the LUN, with no command finished since. Zero
+    /// once a command finishes; None until the path's first login checked it.
+    attentions: Vec<Option<u8>>,
+    /// Why the run must stop: a path came back to a different LUN, or with a different geometry.
+    stop: Option<String>,
+    /// The side login that checks one path's LUN every `RECHECK_EVERY`: when the last began, and the one in
+    /// progress (its path and result).
+    recheck_at: Instant,
+    rechecking: Option<(usize, mpsc::Receiver<SendOpen<F::Session>>)>,
+    recheck_next: usize,
+    /// Whether "no path can take I/O" has been said since a path last could.
+    said_no_path: bool,
+    /// Per path: when it dropped (None while up), and the last failed login again said, and when.
+    dropped_at: Vec<Option<Instant>>,
+    said_failure: Vec<Option<(String, Instant)>>,
     lanes: Lanes,
     geometry: Geometry,
 }
 
 impl<F: Fabric> Pool<F> {
     /// Opens every path and checks that they all name the same namespace.
+    /// A path that cannot be opened (no answer, a refused login) is left down and tried again in the
+    /// background, as a path that drops is, and the run goes on over the others; with no path open, the open
+    /// fails. A path that reaches a different LUN, a LUN or target its target does not have, or reports a
+    /// different geometry, fails it at once: that is a mistake in the paths, not an outage.
     pub fn open(fabric: F, paths: &[F::Path], policy: Policy, seed: u64) -> Result<Self> {
         let mut sessions: Vec<Option<F::Session>> = Vec::with_capacity(paths.len());
+        let mut down_at: Vec<Option<Instant>> = Vec::with_capacity(paths.len());
         let mut geometry: Option<Geometry> = None;
         let mut tiers: Vec<Option<u8>> = Vec::with_capacity(paths.len());
+        let mut errors: Vec<String> = Vec::new();
         for path in paths {
-            let (session, found) = fabric.open(path)?;
+            let (session, found) = match fabric.open(path) {
+                Ok(opened) => opened,
+                Err(e) if alarm_headline(&e).is_some() || paths.len() == 1 => {
+                    let label = fabric.label(path);
+                    return Err(if e.starts_with(&label) {
+                        e
+                    } else {
+                        format!("{label}: {e}")
+                    });
+                }
+                Err(e) => {
+                    say_down(&fabric.label(path), &e);
+                    errors.push(e);
+                    sessions.push(None);
+                    down_at.push(Some(Instant::now()));
+                    tiers.push(None);
+                    continue;
+                }
+            };
             tiers.push(session.tier());
             match geometry {
                 None => geometry = Some(found),
@@ -191,9 +389,24 @@ impl<F: Fabric> Pool<F> {
                 Some(_) => {}
             }
             sessions.push(Some(session));
+            down_at.push(None);
         }
-        let geometry = geometry.ok_or("no paths")?;
+        let Some(geometry) = geometry else {
+            return Err(match errors.len() {
+                0 => "no paths".to_string(),
+                1 => errors.remove(0),
+                n => format!(
+                    "none of the {n} paths could be opened: {}",
+                    errors.join("; ")
+                ),
+            });
+        };
         let lanes = Lanes::new(sessions.len(), policy, seed)?;
+        for (path, down) in down_at.iter().enumerate() {
+            if down.is_some() {
+                lanes.mark_unavailable(path);
+            }
+        }
         let stats = tiers
             .iter()
             .map(|&alua| PathStats {
@@ -220,14 +433,22 @@ impl<F: Fabric> Pool<F> {
             next_wait: 0,
             in_flight: 0,
             paths: paths.to_vec(),
-            down_at: vec![None; paths.len()],
+            down_at,
             slot_inflight: Vec::new(),
             sessions,
             last_write_path: None,
             no_path_since: None,
-            last_error: None,
+            last_error: errors.pop(),
             stats,
             failed: Vec::with_capacity(paths.len()),
+            attentions: vec![Some(0); paths.len()],
+            stop: None,
+            recheck_at: Instant::now(),
+            rechecking: None,
+            recheck_next: 0,
+            said_no_path: false,
+            dropped_at: vec![None; paths.len()],
+            said_failure: vec![None; paths.len()],
             geometry,
             fabric: Arc::new(fabric),
         })
@@ -235,6 +456,211 @@ impl<F: Fabric> Pool<F> {
 
     pub fn capacity_bytes(&self) -> u64 {
         self.geometry.capacity_bytes
+    }
+
+    pub fn fabric(&self) -> &F {
+        &self.fabric
+    }
+
+    /// SYNCHRONIZE CACHE through the first path with a session: its label, and whether the target
+    /// supports it. The cache is the LUN's, so one path stores what every path wrote.
+    pub fn flush(&mut self) -> Result<(String, bool)> {
+        let Some(p) = (0..self.sessions.len()).find(|&p| self.sessions[p].is_some()) else {
+            return Err("no path has a session".into());
+        };
+        let label = self.labels[p].clone();
+        let supported = self.sessions[p]
+            .as_mut()
+            .expect("found above")
+            .flush()
+            .map_err(|e| format!("{label}: {e}"))?;
+        Ok((label, supported))
+    }
+
+    /// The paths with a session now.
+    pub fn open_count(&self) -> usize {
+        self.sessions.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// The alarm for path `path` reporting `found` where the run opened `self.geometry`.
+    fn resized(&self, path: usize, found: Geometry) -> String {
+        alarm(
+            RESIZED,
+            &[
+                format!(
+                    "{}: {} bytes in blocks of {}",
+                    self.labels[path], found.capacity_bytes, found.block_len
+                ),
+                format!(
+                    "the run opened {} bytes in blocks of {}",
+                    self.geometry.capacity_bytes, self.geometry.block_len
+                ),
+            ],
+        )
+    }
+
+    /// Every `RECHECK_EVERY`, logs in to the next path on its own thread, as a reconnect does, which checks
+    /// the LUN behind it (its ID and serial) and its geometry; a different or missing LUN stops the run.
+    /// Any other failure is left to the path's own session.
+    fn recheck_lun(&mut self) {
+        if let Some((path, rx)) = &self.rechecking {
+            let path = *path;
+            match rx.try_recv() {
+                Ok(SendOpen(Ok((_, found)))) => {
+                    if found != self.geometry {
+                        self.stop = Some(self.resized(path, found));
+                    } else if !RECHECK_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!(
+                            "*info* every {} s spit logs in to a path on the side and checks the LUN is \
+                             the one the run opened; the first check, through {}: {}, the same size. \
+                             Only a change is said from now on",
+                            RECHECK_EVERY.as_secs(),
+                            self.labels[path],
+                            self.fabric.identity().map_or_else(
+                                || "the same LUN".to_string(),
+                                |id| format!("the same LUN ({id})")
+                            )
+                        );
+                    }
+                    self.rechecking = None;
+                }
+                Ok(SendOpen(Err(e))) => {
+                    if self.stop.is_none() {
+                        self.stop = alarm_for(&self.labels[path], &e);
+                    }
+                    self.rechecking = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.rechecking = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            return;
+        }
+        if self.recheck_at.elapsed() < RECHECK_EVERY || !claim_recheck() {
+            return;
+        }
+        self.recheck_at = Instant::now();
+        let count = self.sessions.len();
+        let Some(path) = (0..count)
+            .map(|i| (self.recheck_next + i) % count)
+            .find(|&p| self.sessions[p].is_some())
+        else {
+            return;
+        };
+        self.recheck_next = path + 1;
+        let (tx, rx) = mpsc::channel();
+        let fabric = Arc::clone(&self.fabric);
+        let spec = self.paths[path].clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(SendOpen(fabric.open(&spec)));
+        });
+        self.rechecking = Some((path, rx));
+    }
+
+    /// Stops the run when a path came back changed.
+    fn stop_if_changed(&mut self) -> std::result::Result<(), Failure> {
+        match self.stop.take() {
+            Some(why) => Err(Failure::from(io::Error::other(why))),
+            None => match ALARM.get() {
+                Some(why) => Err(Failure::from(io::Error::other(why.clone()))),
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// Reads the same blocks through every path and compares them, before any I/O, so paths that report
+    /// one LUN but reach different storage (a server that reuses another's target names and IDs) stop the
+    /// run. A block that differs is read again, in case another host wrote it meanwhile. A path that cannot
+    /// serve reads now (standby) is left out. Returns what it compared, for the line spit prints.
+    pub fn compare_paths(&mut self) -> Result<String> {
+        let block = self.geometry.block_len as u64;
+        let blocks = self.geometry.capacity_bytes / block.max(1);
+        let per = (4096 / block).clamp(1, blocks.max(1));
+        let lbas: Vec<u64> = SAMPLES
+            .iter()
+            .map(|&(n, d)| blocks.saturating_sub(per) * n / d)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let len = (per * block) as usize;
+        let mut paths_read: Vec<usize> = Vec::new();
+        let mut all_zero = true;
+        for &lba in &lbas {
+            let io = Io {
+                write: false,
+                lba,
+                blocks: per as u32,
+            };
+            let mut reference: Option<(usize, Vec<u8>)> = None;
+            for p in 0..self.sessions.len() {
+                let Some(data) = self.read_for_compare(p, io, len)? else {
+                    continue;
+                };
+                if !paths_read.contains(&p) {
+                    paths_read.push(p);
+                }
+                all_zero &= data.iter().all(|&b| b == 0);
+                let Some((first, want)) = &reference else {
+                    reference = Some((p, data));
+                    continue;
+                };
+                let (first, mut want, mut got) = (*first, want.clone(), data);
+                // Another host may have written the block between the two reads: read both again.
+                for _ in 0..2 {
+                    if got == want {
+                        break;
+                    }
+                    want = self.read_for_compare(first, io, len)?.unwrap_or_default();
+                    got = self.read_for_compare(p, io, len)?.unwrap_or_default();
+                }
+                if got != want {
+                    return Err(format!(
+                        "{} and {} report one LUN but read different data at LBA {lba}: they reach \
+                         different storage (a target that reuses names and IDs across servers?), so \
+                         spit stopped before any I/O; a host's multipath would mix their data",
+                        self.labels[first], self.labels[p]
+                    ));
+                }
+            }
+        }
+        if paths_read.len() < 2 {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            "{} blocks of {} bytes read alike through {} paths{}",
+            lbas.len(),
+            len,
+            paths_read.len(),
+            if all_zero {
+                " (all zero, so a copy of the LUN elsewhere would read alike too)"
+            } else {
+                ""
+            }
+        ))
+    }
+
+    /// One read on path `p` for `compare_paths`: None when the path is down or cannot serve reads now.
+    fn read_for_compare(&mut self, p: usize, io: Io, len: usize) -> Result<Option<Vec<u8>>> {
+        let Some(session) = self.sessions[p].as_mut() else {
+            return Ok(None);
+        };
+        if session.check(io).is_err() {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; len];
+        // SAFETY: `buf` outlives the command: poll_within returns it before `buf` is dropped.
+        unsafe { session.submit(0, io, buf.as_mut_ptr(), len)? };
+        let done = session.poll_within(COMMAND_TIMEOUT)?;
+        if done.status == 0 {
+            Ok(Some(buf))
+        } else if done.unavailable || session.changed(&done) {
+            Ok(None)
+        } else {
+            Err(format!(
+                "{}: {}",
+                self.labels[p],
+                session.failure(io, &done)
+            ))
+        }
     }
 
     pub fn block_len(&self) -> u32 {
@@ -270,9 +696,33 @@ impl<F: Fabric> Pool<F> {
 
     /// Takes a path down after its connection dropped. Its commands in flight go back on the retry list,
     /// and the path reconnects after `RECONNECT_AFTER`.
-    fn disconnect(&mut self, path: usize) {
+    fn disconnect(&mut self, path: usize, why: &str) {
         // Taking a path down is failover bookkeeping, not I/O: its allocations are not the hot path.
-        crate::allocation::untracked(|| self.take_down(path));
+        crate::allocation::untracked(|| {
+            let moved = (0..self.slot_inflight.len())
+                .filter(|&s| self.slot_inflight[s] && self.slot_path[s] == path)
+                .count();
+            self.last_error = Some(format!("{}: {why}", self.labels[path]));
+            self.dropped_at[path] = Some(Instant::now());
+            self.take_down(path);
+            let others = self.lanes.usable_count();
+            if !first_to_say("dropped", &self.labels[path]) {
+                return;
+            }
+            eprintln!(
+                "*warning* {} dropped: {why}. {}; spit logs in again in {} s and checks the LUN (ID, \
+                 serial, size) before it sends this path more I/O",
+                self.labels[path],
+                match (moved, others > 0) {
+                    (0, _) => "Nothing was in flight on it".to_string(),
+                    (1, true) => "Its 1 command in flight goes to the other paths".into(),
+                    (1, false) => "Its 1 command in flight waits for a path".into(),
+                    (n, true) => format!("Its {n} commands in flight go to the other paths"),
+                    (n, false) => format!("Its {n} commands in flight wait for a path"),
+                },
+                RECONNECT_AFTER.as_secs()
+            );
+        });
     }
 
     fn take_down(&mut self, path: usize) {
@@ -351,7 +801,17 @@ impl<F: Fabric> Pool<F> {
             );
             return Ok(Some((first, polled)));
         }
-        match self.watch.wait(soonest.1, self.next_wait) {
+        // While a path is down or being checked, wake often enough to take it up the moment it is back,
+        // rather than after the busy paths' wait (up to COMMAND_TIMEOUT).
+        let pending = self.rechecking.is_some()
+            || self.reconnecting.iter().any(Option::is_some)
+            || self.down_at.iter().any(Option::is_some);
+        let wait = if pending {
+            soonest.1.min(PENDING_WAKE)
+        } else {
+            soonest.1
+        };
+        match self.watch.wait(wait, self.next_wait) {
             Ok(Some(p)) => {
                 self.next_wait = p + 1;
                 let polled = self.sessions[p]
@@ -374,7 +834,8 @@ impl<F: Fabric> Pool<F> {
                 Ok(Some((
                     p,
                     Err(format!(
-                        "no answer to the command within {:.1} s",
+                        "the target did not answer a command within {:.1} s (a hung target, a lost \
+                         link, or an MTU mismatch that passes small packets and drops large ones)",
                         limit.as_secs_f64()
                     )),
                 )))
@@ -447,8 +908,41 @@ impl<F: Fabric> Pool<F> {
                 }
             };
             match got {
+                Ok(SendOpen(Ok((_, found)))) if found != self.geometry => {
+                    self.reconnecting[path] = None;
+                    self.stop = Some(self.resized(path, found));
+                }
+                Ok(SendOpen(Err(e))) if alarm_headline(&e).is_some() => {
+                    self.reconnecting[path] = None;
+                    self.stop = alarm_for(&format!("{} logged in again", self.labels[path]), &e);
+                }
                 Ok(SendOpen(Ok((session, _)))) => {
                     self.reconnecting[path] = None;
+                    self.attentions[path] = Some(0);
+                    self.said_failure[path] = None;
+                    let lun = self.fabric.identity().map_or_else(
+                        || "the same LUN".to_string(),
+                        |id| format!("the same LUN ({id})"),
+                    );
+                    let size = format!(
+                        "the same size ({} bytes in blocks of {})",
+                        self.geometry.capacity_bytes, self.geometry.block_len
+                    );
+                    let at = self.dropped_at[path].take();
+                    match at.filter(|_| first_to_say("up", &self.labels[path])) {
+                        Some(at) => eprintln!(
+                            "*note* {} logged in again after {:.1} s: {lun}, {size}; it takes I/O again",
+                            self.labels[path],
+                            at.elapsed().as_secs_f64()
+                        ),
+                        None if at.is_none() && first_to_say("up", &self.labels[path]) => {
+                            eprintln!(
+                                "*note* {} is up: logged in; {lun}, {size}; it takes I/O from now",
+                                self.labels[path]
+                            )
+                        }
+                        None => {}
+                    }
                     self.lanes
                         .set_tier(path, session.tier().unwrap_or(super::lanes::TIER_OPTIMIZED));
                     self.sessions[path] = Some(session);
@@ -459,7 +953,20 @@ impl<F: Fabric> Pool<F> {
                 Ok(SendOpen(Err(e))) => {
                     self.reconnecting[path] = None;
                     self.down_at[path] = Some(Instant::now());
-                    self.last_error = Some(e);
+                    // Each failure is said when it is new, and again every half minute while it lasts.
+                    let say = match &self.said_failure[path] {
+                        Some((said, at)) => *said != e || at.elapsed() >= Duration::from_secs(30),
+                        None => true,
+                    };
+                    if say && first_to_say(&e, &self.labels[path]) {
+                        eprintln!(
+                            "*warning* {}: logging in again failed: {e}; spit tries again every {} s",
+                            self.labels[path],
+                            RECONNECT_AFTER.as_secs()
+                        );
+                        self.said_failure[path] = Some((e.clone(), Instant::now()));
+                    }
+                    self.last_error = Some(format!("{}: {e}", self.labels[path]));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.reconnecting[path] = None;
@@ -497,13 +1004,17 @@ impl<F: Fabric> Pool<F> {
         loop {
             // Bring back any path whose wait is over, even while the others are busy.
             self.try_reconnect();
+            crate::allocation::untracked(|| self.recheck_lun());
+            self.stop_if_changed()?;
             for path in 0..self.sessions.len() {
+                let mark = crate::allocation::count_now();
                 let failed = match self.sessions[path].as_mut() {
-                    Some(session) => session.tick().is_err(),
-                    None => false,
+                    Some(session) => session.tick().err(),
+                    None => None,
                 };
-                if failed {
-                    self.disconnect(path);
+                if let Some(e) = failed {
+                    crate::allocation::forgive_since(mark);
+                    self.disconnect(path, &e);
                 }
             }
             // Send as much as the paths will take.
@@ -575,15 +1086,36 @@ impl<F: Fabric> Pool<F> {
                         }
                         // Nothing is usable: wait for a reconnect, then try again, for NO_PATH_LIMIT.
                         let since = *self.no_path_since.get_or_insert_with(Instant::now);
+                        if !self.said_no_path {
+                            self.said_no_path = true;
+                            crate::allocation::untracked(|| {
+                                eprintln!(
+                                    "*warning* no path can take I/O now (the last error: {}); spit \
+                                     tries each again every {} s, for up to {} s",
+                                    self.last_error.as_deref().unwrap_or("none reported"),
+                                    RECONNECT_AFTER.as_secs(),
+                                    NO_PATH_LIMIT.as_secs()
+                                )
+                            });
+                        }
                         if since.elapsed() >= NO_PATH_LIMIT {
-                            return Err(Failure::from(io::Error::other(format!(
-                                "no path to the target could take I/O for {} s; the last error: {}",
-                                NO_PATH_LIMIT.as_secs(),
-                                self.last_error.as_deref().unwrap_or("none reported")
+                            return Err(Failure::from(io::Error::other(alarm(
+                                DISAPPEARED,
+                                &[
+                                    format!(
+                                        "no path could reach it for {} s",
+                                        NO_PATH_LIMIT.as_secs()
+                                    ),
+                                    format!(
+                                        "the last error: {}",
+                                        self.last_error.as_deref().unwrap_or("none reported")
+                                    ),
+                                ],
                             ))));
                         }
                         std::thread::sleep(RECONNECT_POLL);
                         self.try_reconnect();
+                        self.stop_if_changed()?;
                         continue;
                     }
                     if self.lanes.pick_available().is_none() {
@@ -601,13 +1133,15 @@ impl<F: Fabric> Pool<F> {
                 // SAFETY: the queue's arena holds `depth` slots of `stride` bytes; `slot` is one of them.
                 let buf = unsafe { base.add(slot * stride) };
                 // SAFETY: the buffer stays valid and untouched until `poll` returns this slot's tag.
+                let mark = crate::allocation::count_now();
                 let sent = match self.sessions[path].as_mut() {
                     Some(session) => unsafe { session.submit(slot, io, buf, req.len) },
                     None => Err("path has no session".into()),
                 };
-                if sent.is_err() {
+                if let Err(e) = sent {
+                    crate::allocation::forgive_since(mark);
                     // The connection dropped while sending: take the path down and send elsewhere.
-                    self.disconnect(path);
+                    self.disconnect(path, &e);
                     continue;
                 }
                 self.slot_inflight[slot] = true;
@@ -658,9 +1192,8 @@ impl<F: Fabric> Pool<F> {
                 Err(e) => {
                     // The connection dropped, or its oldest command waited too long: take the path down;
                     // its commands are re-sent.
-                    self.last_error = Some(format!("path {p}: {e}"));
                     crate::allocation::forgive_since(mark);
-                    self.disconnect(p);
+                    self.disconnect(p, &e);
                     continue;
                 }
             };
@@ -680,6 +1213,8 @@ impl<F: Fabric> Pool<F> {
                 );
             }
             if done.status == 0 {
+                self.attentions[p] = None;
+                self.said_no_path = false;
                 let nanos = self.slot_started[slot].elapsed().as_nanos() as u64;
                 self.lanes.record(p, nanos);
                 self.stats[p].record(req.write, req.len as u64, nanos);
@@ -689,6 +1224,47 @@ impl<F: Fabric> Pool<F> {
                 complete(slot, req);
                 if !explicit {
                     self.free.push(slot);
+                }
+            } else if self.sessions[p].as_ref().is_some_and(|s| s.gone(&done)) {
+                let io = io_of(req, block).unwrap_or(Io {
+                    write: req.write,
+                    lba: 0,
+                    blocks: 0,
+                });
+                let why = self.sessions[p]
+                    .as_ref()
+                    .map_or_else(String::new, |s| s.failure(io, &done));
+                return Err(Failure::from(io::Error::other(alarm(
+                    DISAPPEARED,
+                    &[format!("{}: {why}", self.labels[p])],
+                ))));
+            } else if self.sessions[p].as_ref().is_some_and(|s| s.changed(&done)) {
+                // The command was not run. Send it again; first log in to the path again, which checks
+                // the LUN, unless this login checked it moments ago and nothing has finished since.
+                self.retry.push(slot);
+                let why = crate::allocation::untracked(|| {
+                    let io = io_of(req, block).unwrap_or(Io {
+                        write: req.write,
+                        lba: 0,
+                        blocks: 0,
+                    });
+                    self.sessions[p]
+                        .as_ref()
+                        .map_or_else(String::new, |s| s.failure(io, &done))
+                });
+                match self.attentions[p] {
+                    Some(n) if n >= ATTENTIONS_AFTER_LOGIN => {
+                        return Err(Failure::from(io::Error::other(format!(
+                            "{}: {n} UNIT ATTENTIONs in a row since its login checked the LUN; the \
+                             last: {why}",
+                            self.labels[p]
+                        ))));
+                    }
+                    Some(n) => self.attentions[p] = Some(n + 1),
+                    None => {
+                        let why = format!("{why}: the device may have changed");
+                        self.disconnect(p, &why);
+                    }
                 }
             } else if done.unavailable {
                 let reason = crate::allocation::untracked(|| {
@@ -813,5 +1389,150 @@ impl<F: Fabric> AsyncIo for Pool<F> {
             |_, _| {},
             complete,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A path to an in-memory LUN of 512-byte blocks: every command finishes at once.
+    struct Disk {
+        data: Vec<u8>,
+        done: VecDeque<Done>,
+    }
+
+    impl Transport for Disk {
+        fn can_submit(&self) -> bool {
+            true
+        }
+        fn inflight(&self) -> usize {
+            self.done.len()
+        }
+        fn check(&self, _: Io) -> Result<()> {
+            Ok(())
+        }
+        unsafe fn submit(&mut self, tag: usize, io: Io, buf: *mut u8, len: usize) -> Result<()> {
+            let at = io.lba as usize * 512;
+            // SAFETY: the caller gives a buffer of `len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(self.data[at..at + len].as_ptr(), buf, len) };
+            self.done.push_back(Done {
+                tag,
+                status: 0,
+                code: 0,
+                unavailable: false,
+                sense: [0; SENSE_CAPACITY],
+                sense_len: 0,
+            });
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Done> {
+            self.done
+                .pop_front()
+                .ok_or_else(|| "nothing in flight".into())
+        }
+        fn failure(&self, _: Io, _: &Done) -> String {
+            String::new()
+        }
+        fn unavailable(&self, _: &Done) -> String {
+            String::new()
+        }
+    }
+
+    /// Path i reaches LUN contents `self.0[i]`; an empty one does not answer.
+    struct Disks(Vec<Vec<u8>>);
+
+    impl Fabric for Disks {
+        type Path = usize;
+        type Session = Disk;
+        fn label(&self, p: &usize) -> String {
+            format!("path{p}")
+        }
+        fn open(&self, p: &usize) -> Result<(Disk, Geometry)> {
+            let data = self.0[*p].clone();
+            if data.is_empty() {
+                return Err(format!("path{p}: connection refused"));
+            }
+            // One byte: a target without the LUN.
+            if data.len() == 1 {
+                return Err(format!("path{p}: {LUN_GONE} 7; it has LUN 0"));
+            }
+            let geometry = Geometry {
+                block_len: 512,
+                capacity_bytes: data.len() as u64,
+            };
+            Ok((
+                Disk {
+                    data,
+                    done: VecDeque::new(),
+                },
+                geometry,
+            ))
+        }
+    }
+
+    fn compare(luns: Vec<Vec<u8>>) -> Result<String> {
+        let paths: Vec<usize> = (0..luns.len()).collect();
+        let mut pool = Pool::open(Disks(luns), &paths, Policy::RoundRobin, 1)?;
+        pool.compare_paths()
+    }
+
+    #[test]
+    fn paths_to_one_storage_read_alike() {
+        let lun: Vec<u8> = (0..1 << 20).map(|i: u32| (i * 7 + i / 512) as u8).collect();
+        let said = compare(vec![lun.clone(), lun.clone(), lun]).unwrap();
+        assert!(said.contains("read alike through 3 paths"), "{said}");
+        let said = compare(vec![vec![0; 1 << 20]; 2]).unwrap();
+        assert!(said.contains("all zero"), "{said}");
+    }
+
+    #[test]
+    fn a_dead_path_is_skipped_at_the_start_and_only_all_dead_fails() {
+        let lun = vec![7u8; 1 << 20];
+        let paths = [0, 1, 2];
+        let pool = Pool::open(
+            Disks(vec![lun.clone(), Vec::new(), lun]),
+            &paths,
+            Policy::RoundRobin,
+            1,
+        )
+        .unwrap();
+        assert!(pool.sessions[1].is_none() && pool.down_at[1].is_some());
+        assert_eq!(pool.lanes.usable_count(), 2);
+        let e = Pool::open(
+            Disks(vec![Vec::new(), Vec::new()]),
+            &paths[..2],
+            Policy::RoundRobin,
+            1,
+        )
+        .err()
+        .unwrap();
+        assert!(e.contains("none of the 2 paths could be opened"), "{e}");
+        // A path to a LUN its target does not have is a mistake in the paths, not an outage: refused.
+        let lun = vec![7u8; 1 << 20];
+        let e = Pool::open(
+            Disks(vec![lun.clone(), vec![0], lun]),
+            &paths,
+            Policy::RoundRobin,
+            1,
+        )
+        .err()
+        .unwrap();
+        assert!(e.contains("path1: the target has no LUN 7"), "{e}");
+    }
+
+    #[test]
+    fn a_path_to_other_storage_with_the_same_identity_stops_the_run() {
+        let lun: Vec<u8> = (0..1 << 20).map(|i: u32| (i * 13) as u8).collect();
+        let mut clone = lun.clone();
+        // A copy that differs only in its last block.
+        let end = clone.len() - 1;
+        clone[end] ^= 0xff;
+        let e = compare(vec![lun.clone(), lun, clone]).unwrap_err();
+        assert!(
+            e.contains("path0 and path2 report one LUN but read different data at LBA 2040"),
+            "{e}"
+        );
     }
 }

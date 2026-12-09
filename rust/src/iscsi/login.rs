@@ -875,6 +875,9 @@ pub(super) fn connect_stream(portal: &str) -> Result<TcpStream> {
     let Some(stream) = connected else {
         return Err(describe_failure(&address, &failures));
     };
+    // A PDU goes out as more than one write (header, digest, data): with Nagle's algorithm each would wait
+    // for the target's delayed acknowledgement of the last, about 40 ms an exchange.
+    stream.set_nodelay(true).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(TIMEOUT))
         .map_err(|e| e.to_string())?;

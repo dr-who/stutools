@@ -18,10 +18,32 @@ use std::{
 /// default, so a slow but working target (a large WRITE SAME, a cache flush) is not failed early.
 const COMMAND_LIMIT: Duration = Duration::from_secs(30);
 
+/// With no byte for this long in the middle of a PDU, the target has stopped sending it: a lost link, or an
+/// MTU mismatch that passes the header and drops the large data. Failing the path then, rather than after
+/// COMMAND_LIMIT, keeps one broken path from holding every path's I/O (the pool reads a PDU whole).
+const MID_PDU_LIMIT: Duration = Duration::from_secs(3);
+
+/// A read in the middle of a PDU that failed, in words.
+fn stalled(what: &str, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted => {
+            format!("{TARGET_CLOSED} ({what}: {e})")
+        }
+        K::WouldBlock | K::TimedOut => format!(
+            "the target stopped sending in the middle of a PDU: nothing for {} s ({what}; a lost \
+             link, or an MTU mismatch that passes small packets and drops large ones)",
+            MID_PDU_LIMIT.as_secs()
+        ),
+        _ => format!("{what}: {e}"),
+    }
+}
+
 /// The error for a command that had no answer within `limit`.
 fn no_answer(limit: Duration) -> String {
     format!(
-        "no answer to the command within {:.1} s",
+        "the target did not answer a command within {:.1} s (a hung target, a lost link, or an MTU \
+         mismatch that passes small packets and drops large ones)",
         limit.as_secs_f64()
     )
 }
@@ -153,9 +175,19 @@ impl Session {
                 self.tx.extend_from_slice(&digest.to_le_bytes());
             }
         }
-        self.stream
-            .write_all(&self.tx)
-            .map_err(|e| format!("sending PDU: {e}"))
+        self.stream.write_all(&self.tx).map_err(|e| {
+            use std::io::ErrorKind as K;
+            match e.kind() {
+                K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted => {
+                    format!("{TARGET_CLOSED} (sending PDU: {e})")
+                }
+                K::WouldBlock | K::TimedOut => format!(
+                    "the target stopped taking data: a send waited {} s (a hung target, or a lost link)",
+                    super::login::TIMEOUT.as_secs()
+                ),
+                _ => format!("sending PDU: {e}"),
+            }
+        })
     }
 
     /// Reads one PDU. Returns its header and leaves its data segment (without padding) in `self.rx`.
@@ -170,18 +202,42 @@ impl Session {
         if wait.is_zero() {
             return Err(no_answer(limit));
         }
-        let _ = self.stream.set_read_timeout(Some(wait));
+        // Reads wait at most MID_PDU_LIMIT: before the first byte of a PDU that only waits again, while the
+        // command has time; once a PDU has begun, a target silent that long has stopped sending it.
+        let started = Instant::now();
+        let _ = self.stream.set_read_timeout(Some(wait.min(MID_PDU_LIMIT)));
         let mut bhs = [0u8; BHS_LEN];
-        self.stream
-            .read_exact(&mut bhs)
-            .map_err(|e| format!("reading PDU header: {e}"))?;
+        let mut got = 0;
+        while got < BHS_LEN {
+            use std::io::ErrorKind as K;
+            match self.stream.read(&mut bhs[got..]) {
+                Ok(0) => {
+                    return Err(format!(
+                        "{TARGET_CLOSED} (reading PDU header: the connection ended)"
+                    ));
+                }
+                Ok(n) => got += n,
+                Err(e) if e.kind() == K::Interrupted => {}
+                Err(e) if got == 0 && matches!(e.kind(), K::WouldBlock | K::TimedOut) => {
+                    let left = wait.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Err(no_answer(limit));
+                    }
+                    let _ = self.stream.set_read_timeout(Some(left.min(MID_PDU_LIMIT)));
+                }
+                Err(e) => return Err(stalled("reading PDU header", &e)),
+            }
+        }
         if self.negotiated.header_digest {
             let mut digest = [0u8; 4];
             self.stream
                 .read_exact(&mut digest)
-                .map_err(|e| format!("reading header digest: {e}"))?;
+                .map_err(|e| stalled("reading header digest", &e))?;
             if u32::from_le_bytes(digest) != crc32c(&bhs) {
-                return Err("header digest mismatch".into());
+                return Err(
+                    "a header digest (CRC32C) mismatch: the PDU was damaged between the target and spit"
+                        .into(),
+                );
             }
         }
         let len = pdu::data_len(&bhs);
@@ -196,14 +252,16 @@ impl Session {
         if padded > 0 {
             self.stream
                 .read_exact(&mut self.rx)
-                .map_err(|e| format!("reading PDU data: {e}"))?;
+                .map_err(|e| stalled("reading PDU data", &e))?;
             if self.negotiated.data_digest {
                 let mut digest = [0u8; 4];
                 self.stream
                     .read_exact(&mut digest)
-                    .map_err(|e| format!("reading data digest: {e}"))?;
+                    .map_err(|e| stalled("reading data digest", &e))?;
                 if u32::from_le_bytes(digest) != crc32c(&self.rx) {
-                    return Err("data digest mismatch".into());
+                    return Err("a data digest (CRC32C) mismatch: the data was damaged between the target and \
+                                spit"
+                        .into());
                 }
             }
         }
@@ -413,6 +471,12 @@ impl Session {
                     self.send_write(buf, len, &r)?;
                 }
                 pdu::NOP_IN => self.answer_nop(&bhs)?,
+                pdu::ASYNC_MESSAGE => {
+                    self.observe(pdu::sequence(&bhs));
+                    if let Some(why) = self.async_message(&bhs) {
+                        return Err(why);
+                    }
+                }
                 // RFC 7143 11.17: the target refuses a PDU it cannot take (reason 05h, command not
                 // supported; 09h, invalid PDU field). The command it carried is over.
                 pdu::REJECT => {
@@ -571,6 +635,16 @@ impl Session {
         self
     }
 
+    /// The LUN field the session's commands carry.
+    pub(super) fn lun_field(&self) -> u64 {
+        self.lun
+    }
+
+    /// Addresses the session's next commands to `lun` (a LUN field, as `Path::lun_field` gives).
+    pub(super) fn set_lun(&mut self, lun: u64) {
+        self.lun = lun;
+    }
+
     /// The CmdSN the next command will carry, which ABORT TASK uses to name a task.
     pub fn cmd_sn(&self) -> u32 {
         self.cmd_sn
@@ -599,6 +673,60 @@ impl Session {
         }
     }
 
+    /// What the target's Async Message says (RFC 7143 11.9), as the reason the path logs in again: None for
+    /// a vendor-specific event, which spit notes and ignores. For a logout request (event 1) spit sends its
+    /// Logout at once, as the target asks.
+    fn async_message(&mut self, bhs: &[u8; BHS_LEN]) -> Option<String> {
+        let parameter = |i: usize| u16::from_be_bytes([bhs[i], bhs[i + 1]]);
+        let (time2wait, time2retain) = (parameter(40), parameter(42));
+        Some(match bhs[36] {
+            0 => {
+                let len = self
+                    .rx
+                    .get(..2)
+                    .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as usize);
+                let sense = self.rx.get(2..2 + len).unwrap_or(&[]);
+                format!(
+                    "the target sent a SCSI asynchronous event ({}; iSCSI Async Message, event 0): the \
+                     device may have changed",
+                    super::scsi::describe_sense(sense)
+                )
+            }
+            1 => {
+                let itt = self.next_itt();
+                let header = pdu::logout_request(itt, 0, self.cmd_sn, self.exp_stat_sn);
+                let sent = match self.frame(&header, &[]) {
+                    Ok(()) => "spit logged out",
+                    Err(_) => "spit could not send its logout",
+                };
+                format!(
+                    "{TARGET_LOGGED_OUT} (iSCSI Async Message, event 1: log out within {time2retain} s); \
+                     {sent}"
+                )
+            }
+            2 => format!(
+                "the target is dropping this connection (iSCSI Async Message, event 2; Time2Wait \
+                 {time2wait} s, Time2Retain {time2retain} s)"
+            ),
+            3 => format!(
+                "the target is dropping every connection of the session (iSCSI Async Message, event \
+                 3; Time2Wait {time2wait} s, Time2Retain {time2retain} s)"
+            ),
+            4 => format!(
+                "the target asked to negotiate the session's parameters again (iSCSI Async Message, \
+                 event 4, within {time2retain} s)"
+            ),
+            5 => "the target is ending every task on the LUN (iSCSI Async Message, event 5)".into(),
+            event => {
+                eprintln!(
+                    "*info* the target sent iSCSI Async Message event {event} (code {}); spit carries on",
+                    bhs[37]
+                );
+                return None;
+            }
+        })
+    }
+
     /// Logs out and closes the session. A failed logout is returned, not ignored.
     pub fn logout(mut self) -> Result<()> {
         let itt = self.next_itt();
@@ -609,9 +737,83 @@ impl Session {
     }
 }
 
+/// How the reason starts when the target asked spit to log out.
+pub const TARGET_LOGGED_OUT: &str = "the target logged spit out: it asked spit to log out";
+/// How the reason starts when the target closed the connection.
+pub const TARGET_CLOSED: &str = "the target closed the connection";
+
 #[cfg(test)]
 mod tests {
     use super::super::login::login;
+    use super::*;
+
+    /// A target that answers spit's first command with Async Message `event` (and `data`), then reads
+    /// what spit sends next. Returns the session's error and the opcode of spit's next PDU, if any.
+    fn after_async(event: u8, data: &[u8]) -> (String, Option<u8>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let data = data.to_vec();
+        let target = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut command = [0u8; BHS_LEN];
+            c.read_exact(&mut command).unwrap();
+            let mut message = [0u8; BHS_LEN];
+            message[0] = pdu::ASYNC_MESSAGE;
+            message[1] = 0x80;
+            message[5..8].copy_from_slice(&(data.len() as u32).to_be_bytes()[1..]);
+            message[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+            message[28..32].copy_from_slice(&2u32.to_be_bytes());
+            message[32..36].copy_from_slice(&64u32.to_be_bytes());
+            message[36] = event;
+            message[40..42].copy_from_slice(&2u16.to_be_bytes());
+            message[42..44].copy_from_slice(&20u16.to_be_bytes());
+            c.write_all(&message).unwrap();
+            let mut padded = data.clone();
+            padded.resize(data.len().div_ceil(4) * 4, 0);
+            c.write_all(&padded).unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+                .unwrap();
+            let mut next = [0u8; BHS_LEN];
+            c.read_exact(&mut next).ok().map(|_| next[0] & 0x3f)
+        });
+        let stream = std::net::TcpStream::connect(address).unwrap();
+        let negotiated = super::super::login::Negotiated {
+            max_recv: 8192,
+            own_max_recv: 8192,
+            ..Default::default()
+        };
+        let mut session = Session::established(stream, negotiated, 1, 1, 64);
+        let mut buf = [0u8; 512];
+        let e = session
+            .command_into(&super::super::scsi::block_cdb(0x28, 0, 1), &mut buf, None)
+            .unwrap_err();
+        drop(session);
+        (e, target.join().unwrap())
+    }
+
+    #[test]
+    fn a_target_that_logs_spit_out_is_answered_and_said() {
+        let (e, next) = after_async(1, &[]);
+        assert!(e.starts_with(TARGET_LOGGED_OUT), "{e}");
+        assert!(
+            e.contains("event 1") && e.contains("spit logged out"),
+            "{e}"
+        );
+        assert_eq!(next, Some(pdu::LOGOUT_REQUEST));
+        let (e, _) = after_async(2, &[]);
+        assert!(
+            e.contains("dropping this connection") && e.contains("Time2Wait 2 s"),
+            "{e}"
+        );
+        // A SCSI event carries its sense data: here CAPACITY DATA HAS CHANGED.
+        let mut sense = vec![0u8, 18];
+        sense.extend([
+            0x70, 0, 6, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x2a, 0x09, 0, 0, 0, 0,
+        ]);
+        let (e, _) = after_async(0, &sense);
+        assert!(e.contains("capacity data has changed"), "{e}");
+    }
 
     /// Live test: needs a target that accepts AuthMethod=None for this initiator.
     /// Run: SPIT_ISCSI_PORTAL=103.187.7.170 SPIT_ISCSI_TARGET=iqn... SPIT_ISCSI_INITIATOR=iqn...

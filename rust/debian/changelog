@@ -1,3 +1,13 @@
+stutools (3.0.5-1) unstable; urgency=medium
+
+  * A LUN that changes, shrinks or disappears under spit: a banner, at once.
+  * Each path drop and login again is said, with why; dead paths are skipped.
+  * The target logging spit out (Async Message) is answered and said.
+  * After a run that wrote, SYNCHRONIZE CACHE; failure fails the run.
+  * iscsi/faults: benches with bad sectors, lost links, MTU, a fault proxy.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 23:00:00 +1300
+
 stutools (3.0.4-1) unstable; urgency=medium
 
   * Mutual CHAP for workloads, listings and inspect: --chap-target-user.

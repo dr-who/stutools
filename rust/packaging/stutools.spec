@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.4
+Version:        3.0.5
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,13 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Wed Dec 09 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.5-1
+- A LUN that changes, shrinks or disappears under spit: a banner, at once.
+- Each path drop and login again is said, with why; dead paths are skipped.
+- The target logging spit out (Async Message) is answered and said.
+- After a run that wrote, SYNCHRONIZE CACHE; failure fails the run.
+- iscsi/faults: benches with bad sectors, lost links, MTU, a fault proxy.
+
 * Wed Dec 09 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.4-1
 - Mutual CHAP for workloads, listings and inspect: --chap-target-user.
 - A target that fails mutual CHAP stops spit.

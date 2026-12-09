@@ -48,32 +48,85 @@ pub fn check_status(operation: &str, status: u8, sense: &[u8]) -> Result<()> {
     if status == 0 {
         return Ok(());
     }
-    let sense: String = sense.iter().map(|b| format!("{b:02x}")).collect();
-    Err(format!(
-        "{operation}: SCSI status {status:#04x}, sense {}",
-        if sense.is_empty() {
-            "none".into()
-        } else {
-            sense
+    let hex: String = sense.iter().map(|b| format!("{b:02x}")).collect();
+    let why = match status {
+        0x02 if sense.is_empty() => {
+            "CHECK CONDITION with no sense data: the target gave no reason".to_string()
         }
-    ))
+        0x02 => format!("CHECK CONDITION: {}; sense {hex}", describe_sense(sense)),
+        0x08 => "BUSY: the target cannot take the command now".into(),
+        0x18 => "RESERVATION CONFLICT: another initiator holds a reservation on the LUN \
+                 (spit --hold-probe shows the holder and the registered keys)"
+            .into(),
+        0x28 => "TASK SET FULL: the target's queue is full (a lower queue depth?)".into(),
+        0x30 => "ACA ACTIVE".into(),
+        0x40 => "TASK ABORTED: another initiator's action ended the command".into(),
+        _ if hex.is_empty() => "sense none".into(),
+        _ => format!("sense {hex}"),
+    };
+    Err(format!("{operation}: SCSI status {status:#04x}, {why}"))
 }
 
 /// Turns a SCSI status other than GOOD into an error that shows the sense data.
 pub fn check(operation: &str, outcome: &Outcome) -> Result<()> {
-    if outcome.status == 0 {
-        return Ok(());
+    check_status(operation, outcome.status, &outcome.sense)
+}
+
+/// The sense key of a UNIT ATTENTION.
+pub const UNIT_ATTENTION: u8 = 0x6;
+/// The peripheral qualifier of a LUN number with no LUN behind it (SPC-6 6.7.2).
+pub const NOT_CONNECTED: u8 = 0x3;
+
+/// Sense data in words: the sense key, and the additional sense code with its name where spit knows it:
+/// "UNIT ATTENTION, ASC 2a/09 (capacity data has changed)".
+pub fn describe_sense(sense: &[u8]) -> String {
+    let (key, asc, ascq) = super::cases::sense(sense);
+    let key_name = match key {
+        0x0 => "NO SENSE",
+        0x1 => "RECOVERED ERROR",
+        0x2 => "NOT READY",
+        0x3 => "MEDIUM ERROR",
+        0x4 => "HARDWARE ERROR",
+        0x5 => "ILLEGAL REQUEST",
+        0x6 => "UNIT ATTENTION",
+        0x7 => "DATA PROTECT",
+        0xb => "ABORTED COMMAND",
+        0xe => "MISCOMPARE",
+        _ => "sense key",
+    };
+    let name = match (asc, ascq) {
+        (0x04, 0x0a) => "asymmetric access state transition",
+        (0x04, 0x0b) => "target port in standby state",
+        (0x04, 0x0c) => "target port in unavailable state",
+        (0x04, _) => "logical unit not ready",
+        (0x0c, _) => "write error",
+        (0x11, _) => "unrecovered read error",
+        (0x20, 0x00) => "invalid command operation code",
+        (0x21, 0x00) => "logical block address out of range",
+        (0x24, 0x00) => "invalid field in CDB",
+        (0x25, 0x00) => "logical unit not supported",
+        (0x27, _) => "write protected",
+        (0x29, _) => "power on, reset or I_T nexus loss",
+        (0x2a, 0x01) => "mode parameters changed",
+        (0x2a, 0x06) => "asymmetric access state changed",
+        (0x2a, 0x09) => "capacity data has changed",
+        (0x2a, _) => "parameters changed",
+        (0x3a, _) => "medium not present",
+        (0x3f, 0x03) => "inquiry data has changed",
+        (0x3f, 0x0e) => "reported LUNs data has changed",
+        (0x3f, _) => "target operating conditions have changed",
+        _ => "",
+    };
+    let key_text = if key_name == "sense key" {
+        format!("sense key {key:#x}")
+    } else {
+        key_name.to_string()
+    };
+    if name.is_empty() {
+        format!("{key_text}, ASC {asc:02x}/{ascq:02x}")
+    } else {
+        format!("{key_text}, ASC {asc:02x}/{ascq:02x} ({name})")
     }
-    let sense: String = outcome.sense.iter().map(|b| format!("{b:02x}")).collect();
-    Err(format!(
-        "{operation}: SCSI status {:#04x}, sense {}",
-        outcome.status,
-        if sense.is_empty() {
-            "none".into()
-        } else {
-            sense
-        }
-    ))
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
@@ -103,6 +156,8 @@ pub const NO_ALUA: &str = "none (all active)";
 /// Standard INQUIRY data: peripheral type, ALUA support, vendor, product and revision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inquiry {
+    /// The peripheral qualifier (SPC-6 6.7.2): `NOT_CONNECTED` when no LUN is behind this number.
+    pub qualifier: u8,
     pub peripheral: u8,
     /// TPGS (SPC-6 6.7.2): 0 when the device has no target port groups, so no REPORT TARGET PORT
     /// GROUPS either (`NO_ALUA`).
@@ -117,6 +172,7 @@ pub fn inquiry(s: &mut impl Commands) -> Result<Inquiry> {
     check("INQUIRY", &o)?;
     let d = &o.data;
     Ok(Inquiry {
+        qualifier: d.first().copied().unwrap_or(0) >> 5,
         peripheral: d.first().copied().unwrap_or(0xff) & 0x1f,
         tpgs: d.get(5).map_or(0, |b| (b >> 4) & 0x3),
         vendor: text(d.get(8..16).unwrap_or(&[])),
@@ -324,6 +380,39 @@ pub fn port_groups(s: &mut impl Commands) -> Result<Vec<PortGroup>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sense_reads_as_words() {
+        let fixed = |key: u8, asc: u8, ascq: u8| {
+            let mut s = vec![
+                0x70, 0, key, 0, 0, 0, 0, 10, 0, 0, 0, 0, asc, ascq, 0, 0, 0, 0,
+            ];
+            s.truncate(18);
+            s
+        };
+        assert_eq!(
+            describe_sense(&fixed(6, 0x2a, 0x09)),
+            "UNIT ATTENTION, ASC 2a/09 (capacity data has changed)"
+        );
+        assert_eq!(
+            describe_sense(&[0x72, 0x05, 0x25, 0x00]),
+            "ILLEGAL REQUEST, ASC 25/00 (logical unit not supported)"
+        );
+        assert_eq!(
+            check_status("READ(10)", 2, &[]).unwrap_err(),
+            "READ(10): SCSI status 0x02, CHECK CONDITION with no sense data: the target gave no reason"
+        );
+        assert!(
+            check_status("WRITE(10)", 0x18, &[])
+                .unwrap_err()
+                .contains("RESERVATION CONFLICT: another initiator")
+        );
+        let e = check_status("READ(10)", 2, &fixed(2, 0x04, 0x0b)).unwrap_err();
+        assert!(
+            e.contains("NOT READY, ASC 04/0b (target port in standby state); sense 7000"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn read10_and_write10_cdbs_put_lba_and_count_big_endian() {

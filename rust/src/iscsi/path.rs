@@ -52,6 +52,21 @@ pub fn is_iscsi_name(name: &str) -> bool {
         .any(|p| name.len() > p.len() && name.starts_with(p))
 }
 
+/// An iSCSI name as targets compare it: names are case-insensitive (RFC 3722 stringprep folds case; RFC 7143
+/// 4.2.7.1), so `IQN.2026-10.COM.EXAMPLE:LUN` is `iqn.2026-10.com.example:lun`. An eui. or naa. name keeps
+/// its hex digits as given, which is how they are usually written (`EUI.02004567A425678D` is
+/// `eui.02004567A425678D`). Other text is unchanged.
+pub fn normalize_name(name: &str) -> String {
+    let Some(prefix) = name.get(..4).map(str::to_lowercase) else {
+        return name.to_string();
+    };
+    match prefix.as_str() {
+        "iqn." => name.to_lowercase(),
+        "eui." | "naa." => format!("{prefix}{}", &name[4..]),
+        _ => name.to_string(),
+    }
+}
+
 /// Parses `HOST[:PORT]/IQN[/LUN]`. An iSCSI name never contains a slash, so slashes separate the parts.
 pub fn parse_path(text: &str) -> Result<Path> {
     let refused = || format!("--iscsi takes HOST[:PORT]/IQN[/LUN], not {text}");
@@ -60,7 +75,8 @@ pub fn parse_path(text: &str) -> Result<Path> {
         Some((target, lun)) => (target, lun.parse::<u16>().map_err(|_| refused())?),
         None => (rest, 0),
     };
-    if portal.is_empty() || !is_iscsi_name(target) {
+    let target = normalize_name(target);
+    if portal.is_empty() || !is_iscsi_name(&target) {
         return Err(refused());
     }
     if lun > MAX_LUN {
@@ -70,7 +86,7 @@ pub fn parse_path(text: &str) -> Result<Path> {
     }
     Ok(Path {
         portal: portal.to_string(),
-        target: target.to_string(),
+        target,
         lun,
     })
 }
@@ -78,6 +94,17 @@ pub fn parse_path(text: &str) -> Result<Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iscsi_names_are_case_insensitive() {
+        let p = parse_path("10.0.0.5/IQN.2026-11.X:Disk/1").unwrap();
+        assert_eq!(p.target, "iqn.2026-11.x:disk");
+        assert_eq!(normalize_name("nqn.2014-08.X:Sub"), "nqn.2014-08.X:Sub");
+        assert_eq!(
+            normalize_name("EUI.02004567A425678D"),
+            "eui.02004567A425678D"
+        );
+    }
 
     #[test]
     fn a_path_may_name_a_logical_unit() {
