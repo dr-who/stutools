@@ -4,15 +4,22 @@
 //! error. Used by `--info` and by `--compliance` on a local disk.
 
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
+#[cfg(unix)]
 const SG_IO: libc::c_ulong = 0x2285;
+#[cfg(unix)]
 const SG_DXFER_NONE: i32 = -1;
+#[cfg(unix)]
 const SG_DXFER_TO_DEV: i32 = -2;
+#[cfg(unix)]
 const SG_DXFER_FROM_DEV: i32 = -3;
+#[cfg(unix)]
 /// Room for descriptor-format sense data (SPC-6 4.4.2: up to 252 bytes).
 const SENSE_LEN: usize = 252;
 
+#[cfg(unix)]
 #[repr(C)]
 struct SgIoHdr {
     interface_id: i32,
@@ -48,6 +55,7 @@ pub struct Reply {
     pub resid: i32,
 }
 
+#[cfg(unix)]
 /// Sends `cdb`. With `data` non-empty, the command transfers into it (`to_device` false)
 /// or out of it (`to_device` true).
 pub fn send(
@@ -105,9 +113,12 @@ pub fn send(
     })
 }
 
+#[cfg(unix)]
 const SG_SCSI_RESET: libc::c_ulong = 0x2284;
+#[cfg(unix)]
 const SG_SCSI_RESET_DEVICE: libc::c_int = 1;
 
+#[cfg(unix)]
 /// Asks the host adapter to reset the logical unit behind `file` (a LOGICAL UNIT RESET, SAM-6 7.8).
 /// Needs CAP_SYS_ADMIN; fails with the ioctl's errno.
 pub fn reset_device(file: &File) -> std::result::Result<(), String> {
@@ -126,4 +137,21 @@ pub fn reset_device(file: &File) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// SG_IO is a Linux (and Unix ioctl) interface; elsewhere a local disk cannot be sent SCSI commands, and
+/// nothing calls these: `--info` and local-disk `--compliance` are Linux only.
+#[cfg(not(unix))]
+pub fn send(
+    _file: &File,
+    _cdb: &[u8],
+    _data: &mut [u8],
+    _to_device: bool,
+) -> std::result::Result<Reply, String> {
+    Err("SG_IO: local disks take SCSI commands only on Linux".into())
+}
+
+#[cfg(not(unix))]
+pub fn reset_device(_file: &File) -> std::result::Result<(), String> {
+    Err("SG_SCSI_RESET: local disks take SCSI commands only on Linux".into())
 }

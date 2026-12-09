@@ -165,6 +165,7 @@ pub fn designators(s: &mut impl Commands) -> Result<Vec<Designator>> {
 /// READ CAPACITY(16): the last LBA and the logical block length in bytes.
 /// The block sizes READ CAPACITY(16) reports (SBC-3 5.16): the logical block length, the logical blocks per
 /// physical block as a power of two, and the lowest LBA aligned to a physical block.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // SCSI, not Linux: only the Linux local-disk report calls it so far
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockSizes {
     pub logical: u32,
@@ -172,6 +173,7 @@ pub struct BlockSizes {
     pub lowest_aligned: u64,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // SCSI, not Linux: only the Linux local-disk report calls it so far
 impl BlockSizes {
     /// The physical block length in bytes.
     pub fn physical(&self) -> u64 {
@@ -180,6 +182,7 @@ impl BlockSizes {
 }
 
 /// READ CAPACITY(16)'s block size fields.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // SCSI, not Linux: only the Linux local-disk report calls it so far
 pub fn block_sizes(s: &mut impl Commands) -> Result<BlockSizes> {
     let o = command(s, &READ_CAPACITY_16_CDB, 32)?;
     check("READ CAPACITY(16)", &o)?;

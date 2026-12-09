@@ -3,6 +3,8 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// How many stop signals have arrived: the first ends the workload, the next ends `-v`'s read-back.
+pub static COUNT: AtomicU32 = AtomicU32::new(0);
 /// The console control event that set INTERRUPTED (Windows) or the signal number (Unix), 0 if none.
 pub static SIGNAL: AtomicU32 = AtomicU32::new(0);
 #[cfg(any(windows, test))]
@@ -16,6 +18,7 @@ unsafe extern "C" {
 #[cfg(unix)]
 extern "C" fn interrupt(number: i32) {
     SIGNAL.store(number as u32, Ordering::Relaxed);
+    COUNT.fetch_add(1, Ordering::Relaxed);
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 #[cfg(windows)]
@@ -26,6 +29,7 @@ extern "system" fn interrupt(kind: u32) -> i32 {
     }
     if windows_stop_signal(kind) {
         SIGNAL.store(kind, Ordering::Relaxed);
+        COUNT.fetch_add(1, Ordering::Relaxed);
         INTERRUPTED.store(true, Ordering::Relaxed);
         1
     } else {
@@ -48,6 +52,7 @@ impl Guard {
     pub fn install() -> io::Result<Self> {
         INTERRUPTED.store(false, Ordering::Relaxed);
         SIGNAL.store(0, Ordering::Relaxed);
+        COUNT.store(0, Ordering::Relaxed);
         #[cfg(unix)]
         {
             let handler = interrupt as *const () as usize;

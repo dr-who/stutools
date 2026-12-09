@@ -137,6 +137,96 @@ fn initiators(v: &str) -> Result<(String, Option<String>, Option<String>)> {
     }
 }
 
+/// A comma-separated `--target` or `--portal` list, each entry trimmed; an empty entry is refused.
+fn list(flag: &str, v: &str) -> Result<Vec<String>> {
+    let out: Vec<String> = v.split(',').map(|s| s.trim().to_string()).collect();
+    if out.iter().any(String::is_empty) {
+        return Err(format!("{flag} {v}: an empty entry in the list"));
+    }
+    Ok(out)
+}
+
+/// `--target`, `--portal`, `--lun` and `--nsid`: every target name at every portal (two names and two
+/// portals are four paths), added as the `--iscsi` or `--nvme` paths they spell. The name gives the
+/// transport: iqn., eui. and naa. are iSCSI names (RFC 7143 4.2.7.1), where `--lun` picks the LUN
+/// (default 0), and nqn. names an NVMe subsystem, where `--nsid` picks the namespace (default: its first
+/// active one). A portal's port defaults to the transport's (3260 or 4420). Every path must reach the
+/// one LUN of the run, which the pool checks when it opens them.
+fn target_paths(
+    c: &mut Config,
+    names: &[String],
+    portals: &[String],
+    lun: Option<u32>,
+    nsid: Option<u32>,
+) -> Result<()> {
+    if names.is_empty() {
+        if !portals.is_empty() {
+            return Err("--portal needs --target NAME; to list a portal's targets, use --iscsi HOST or --nvme HOST".into());
+        }
+        if lun.is_some() || nsid.is_some() {
+            return Err("--lun and --nsid need --target NAME and --portal HOST".into());
+        }
+        return Ok(());
+    }
+    if portals.is_empty() {
+        return Err("--target needs --portal HOST[:PORT], the address to connect to".into());
+    }
+    if let Some(p) = portals
+        .iter()
+        .find(|p| p.contains('/') || crate::iscsi::path::is_iscsi_name(p) || p.starts_with("nqn."))
+    {
+        return Err(format!(
+            "--portal {p}: a portal is HOST[:PORT]; give the target name with --target"
+        ));
+    }
+    let is_nvme = |name: &str| name.starts_with("nqn.") && name.len() > 4;
+    if let Some(name) = names
+        .iter()
+        .find(|n| !is_nvme(n) && !crate::iscsi::path::is_iscsi_name(n))
+    {
+        return Err(format!(
+            "--target {name}: a target name starts with iqn., eui. or naa. (iSCSI) or nqn. (NVMe/TCP)"
+        ));
+    }
+    let any_nvme = names.iter().any(|n| is_nvme(n));
+    let any_iscsi = names.iter().any(|n| !is_nvme(n));
+    if lun.is_some() && !any_iscsi {
+        return Err(
+            "--lun is the LUN of an iSCSI target (iqn., eui. or naa.); an NVMe namespace is --nsid"
+                .into(),
+        );
+    }
+    if nsid.is_some() && !any_nvme {
+        return Err(
+            "--nsid is the namespace of an NVMe target (nqn.); an iSCSI LUN is --lun".into(),
+        );
+    }
+    if let Some(n) = lun.filter(|&n| n > u32::from(crate::iscsi::path::MAX_LUN)) {
+        return Err(format!(
+            "--lun {n}: iSCSI LUNs here are 0 to {}",
+            crate::iscsi::path::MAX_LUN
+        ));
+    }
+    if let Some(n) = nsid.filter(|&n| n == 0 || n == u32::MAX) {
+        return Err(format!(
+            "--nsid {n}: namespace IDs are 1 to {}",
+            u32::MAX - 1
+        ));
+    }
+    for name in names {
+        for portal in portals {
+            match (is_nvme(name), nsid) {
+                (true, Some(n)) => c.nvmeof.push(format!("{portal}/{name}/{n}")),
+                (true, None) => c.nvmeof.push(format!("{portal}/{name}")),
+                (false, _) => c
+                    .iscsi
+                    .push(format!("{portal}/{name}/{}", lun.unwrap_or(0))),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
     let args = expand_options(args)?;
     if let Some(pos) = args.iter().position(|a| a == "-h" || a == "--help") {
@@ -212,6 +302,10 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
     let mut fsfiller_cant_stop = false;
     let mut fsfiller_sync = false;
     let mut fsfiller_writes = None;
+    let mut target_names: Vec<String> = Vec::new();
+    let mut portals: Vec<String> = Vec::new();
+    let mut lun: Option<u32> = None;
+    let mut nsid: Option<u32> = None;
     while let Some(flag) = it.next() {
         camera_conflict |= matches!(
             flag.as_str(),
@@ -286,6 +380,15 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
             "-f" => c.files.push(v.into()),
             "--iscsi" | "--scsi" => c.iscsi.extend(crate::paths::expand_connections(v)?),
             "--nvmeof" | "--nvme" => c.nvmeof.extend(crate::paths::expand_connections(v)?),
+            "--target" => target_names.extend(list(flag, v)?),
+            "--portal" => portals.extend(list(flag, v)?),
+            "--lun" | "--nsid" => {
+                let slot = if flag == "--lun" { &mut lun } else { &mut nsid };
+                if slot.is_some() {
+                    return Err(format!("give {flag} once: spit opens one LUN per run"));
+                }
+                *slot = Some(v.parse().map_err(|_| format!("{flag} {v}: not a number"))?);
+            }
             "--compliance-report" => c.compliance_report = Some(v.into()),
             "--scsilevel" => {
                 c.scsi_levels
@@ -445,6 +548,7 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
             _ => return Err(format!("unsupported option {flag}")),
         }
     }
+    target_paths(&mut c, &target_names, &portals, lun, nsid)?;
     if fsfiller {
         if c.cameras.is_some() || c.prefixes.len() != 1 || !c.files.is_empty() || !c.jobs.is_empty()
         {
@@ -649,6 +753,119 @@ mod tests {
     #[test]
     fn accepts_the_reported_large_block_workload() {
         assert!(workload("wk4096s0j32G400R42").is_ok());
+    }
+
+    #[test]
+    fn target_and_portal_name_one_lun_through_every_portal() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let base = ["--iscsi-initiator", "iqn.i", "-c", "r"];
+        let run = |extra: &[&str]| {
+            let mut a = args(extra);
+            a.extend(args(&base));
+            parse(a)
+        };
+        let c = run(&[
+            "--target",
+            "iqn.t:lun",
+            "--portal",
+            "10.0.0.1,10.0.0.2:3261",
+            "--portal",
+            "[fd00::3]",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            c.iscsi,
+            [
+                "10.0.0.1/iqn.t:lun/0",
+                "10.0.0.2:3261/iqn.t:lun/0",
+                "[fd00::3]/iqn.t:lun/0"
+            ]
+        );
+        // Several names for the one LUN: every name at every portal, at the LUN given.
+        let c = run(&[
+            "--target",
+            "iqn.a,eui.02004567A425678D",
+            "--portal",
+            "h1,h2",
+            "--lun",
+            "2",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            c.iscsi,
+            [
+                "h1/iqn.a/2",
+                "h2/iqn.a/2",
+                "h1/eui.02004567A425678D/2",
+                "h2/eui.02004567A425678D/2"
+            ]
+        );
+        // An nqn. name is NVMe/TCP; --nsid is --lun under its NVMe name, and an exact --iscsi path mixes in.
+        let c = run(&[
+            "--target",
+            "nqn.2014-08.x:sub",
+            "--portal",
+            "h1",
+            "--nsid",
+            "1",
+            "--iscsi",
+            "h3/iqn.b",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.nvmeof, ["h1/nqn.2014-08.x:sub/1"]);
+        assert_eq!(c.iscsi, ["h3/iqn.b"]);
+        for (bad, why) in [
+            (&["--target", "iqn.a"][..], "--target needs --portal"),
+            (&["--portal", "h1"][..], "--portal needs --target"),
+            (&["--lun", "1"][..], "need --target"),
+            (
+                &["--target", "nqn.2014-08.x:s", "--portal", "h", "--lun", "1"][..],
+                "is --nsid",
+            ),
+            (
+                &["--target", "iqn.a", "--portal", "h", "--nsid", "1"][..],
+                "is --lun",
+            ),
+            (
+                &[
+                    "--target",
+                    "nqn.2014-08.x:s",
+                    "--portal",
+                    "h",
+                    "--nsid",
+                    "0",
+                ][..],
+                "1 to",
+            ),
+            (
+                &["--target", "10.0.0.1", "--portal", "h"][..],
+                "a target name starts with",
+            ),
+            (
+                &["--target", "iqn.a", "--portal", "iqn.a"][..],
+                "a portal is HOST[:PORT]",
+            ),
+            (
+                &["--target", "iqn.a", "--portal", "h1,,h2"][..],
+                "an empty entry",
+            ),
+            (
+                &[
+                    "--target", "iqn.a", "--portal", "h", "--lun", "1", "--lun", "2",
+                ][..],
+                "once",
+            ),
+            (
+                &["--target", "iqn.a", "--portal", "h", "--lun", "16384"][..],
+                "0 to 16383",
+            ),
+        ] {
+            let e = run(bad).unwrap_err();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
     }
 
     #[test]

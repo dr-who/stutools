@@ -24,6 +24,7 @@ mod rate;
 mod sg_io;
 mod signals;
 mod watchdog;
+mod written;
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == "--cctv-test") {

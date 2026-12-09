@@ -23,7 +23,9 @@ use std::{
 /// MaxRecvDataSegmentLength when a side does not declare it (RFC 7143 13.12).
 const DEFAULT_MAX_RECV: usize = 8192;
 
-pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the TCP connect, and each login answer, may take: open-iscsi's default login_timeout, and the
+/// Microsoft initiator's TCPConnectTime.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) const LOGIN_ITT: u32 = 1;
 
@@ -227,18 +229,31 @@ pub(super) fn reason(error: &str) -> String {
     }
 }
 
+/// A login-phase read error in words: a read timeout (which Linux reports as EAGAIN, "Resource temporarily
+/// unavailable") says that the target sent no answer in time.
+fn read_error(what: &str, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::WouldBlock | K::TimedOut => format!(
+            "{what}: the target sent no answer within {} s",
+            TIMEOUT.as_secs()
+        ),
+        _ => format!("{what}: {e}"),
+    }
+}
+
 /// Reads one login-phase response: the header and its data segment. Digests are not in use yet.
 pub(super) fn read_login_pdu(stream: &mut TcpStream) -> Result<Vec<u8>> {
     crate::watchdog::beat(&[]);
     let mut bhs = [0u8; BHS_LEN];
     stream
         .read_exact(&mut bhs)
-        .map_err(|e| format!("reading login response header: {e}"))?;
+        .map_err(|e| read_error("reading login response header", &e))?;
     let mut pdu = bhs.to_vec();
     pdu.resize(BHS_LEN + pdu::padded(pdu::data_len(&bhs)), 0);
     stream
         .read_exact(&mut pdu[BHS_LEN..])
-        .map_err(|e| format!("reading login response data: {e}"))?;
+        .map_err(|e| read_error("reading login response data", &e))?;
     Ok(pdu)
 }
 
@@ -697,19 +712,23 @@ mod tests {
 
     #[test]
     fn each_connect_error_is_one_named_failure() {
+        // Kinds, not errno numbers: ECONNREFUSED is 111 on Linux and 61 on macOS and FreeBSD.
         use std::io::{Error, ErrorKind};
         let cases = [
-            (Error::from_raw_os_error(111), ConnectFailure::PortNotOpen),
+            (
+                Error::from(ErrorKind::ConnectionRefused),
+                ConnectFailure::PortNotOpen,
+            ),
             (
                 Error::from(ErrorKind::TimedOut),
                 ConnectFailure::PortNotResponding,
             ),
             (
-                Error::from_raw_os_error(113),
+                Error::from(ErrorKind::HostUnreachable),
                 ConnectFailure::HostUnreachable,
             ),
             (
-                Error::from_raw_os_error(101),
+                Error::from(ErrorKind::NetworkUnreachable),
                 ConnectFailure::NetworkUnreachable,
             ),
             (
@@ -717,7 +736,7 @@ mod tests {
                 ConnectFailure::NotPermitted,
             ),
             (
-                Error::from_raw_os_error(99),
+                Error::from(ErrorKind::AddrNotAvailable),
                 ConnectFailure::AddressUnavailable,
             ),
             (
@@ -729,6 +748,20 @@ mod tests {
         for (e, want) in cases {
             assert_eq!(ConnectFailure::of(&e), want, "{e}");
         }
+    }
+
+    #[test]
+    fn a_login_read_timeout_says_the_target_did_not_answer() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            let e = read_error("reading login response header", &Error::from(kind));
+            assert_eq!(
+                e,
+                "reading login response header: the target sent no answer within 15 s"
+            );
+        }
+        let e = read_error("x", &Error::from(ErrorKind::ConnectionReset));
+        assert!(e.starts_with("x: ") && !e.contains("no answer"), "{e}");
     }
 
     #[test]

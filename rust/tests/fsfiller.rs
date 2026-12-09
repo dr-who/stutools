@@ -394,7 +394,8 @@ fn default_help_is_short_and_points_to_full_help() {
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout).into_owned();
     let lines = help.lines().count();
-    assert!(lines <= 26, "default help is {lines} lines:\n{help}");
+    // The iSCSI and NVMe/TCP examples are in the default help as well; the rest is in --help all.
+    assert!(lines <= 70, "default help is {lines} lines:\n{help}");
     for line in help.lines() {
         assert!(
             line.chars().count() <= 80,

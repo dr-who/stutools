@@ -25,11 +25,15 @@ fn from_file(path: &Path) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// This machine's name, lower case and limited to the characters an IQN allows, or "host".
+/// This machine's name, lower case and limited to the characters an IQN allows, or "host". The same
+/// name every run, so a target can admit it once.
 fn host_name() -> String {
-    let raw = ["/proc/sys/kernel/hostname", "/etc/hostname"]
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
+    let raw = system_host_name()
+        .or_else(|| {
+            ["/proc/sys/kernel/hostname", "/etc/hostname"]
+                .iter()
+                .find_map(|p| std::fs::read_to_string(p).ok())
+        })
         .unwrap_or_default();
     let name: String = raw
         .trim()
@@ -38,6 +42,35 @@ fn host_name() -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
         .collect();
     if name.is_empty() { "host".into() } else { name }
+}
+
+/// The host name the system reports: gethostname(2) where libc is linked, COMPUTERNAME on Windows. macOS
+/// has neither /proc nor /etc/hostname, so without this every Mac would log in as the same name.
+fn system_host_name() -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer is valid for its whole length, and gethostname writes no more than that.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned()).filter(|n| !n.trim().is_empty())
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME").ok()
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd"
+    )))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]

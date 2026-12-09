@@ -13,9 +13,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a synchronous command may take before the answer is given up on, however many PDUs the target
-/// sends meanwhile (a target that keeps answering with NOP-In would otherwise hold the command forever).
-const COMMAND_LIMIT: Duration = Duration::from_secs(10);
+/// How long a command may take before the answer is given up on, however many PDUs the target sends meanwhile
+/// (a target that keeps answering with NOP-In would otherwise hold the command forever): the Linux SCSI disk
+/// default, so a slow but working target (a large WRITE SAME, a cache flush) is not failed early.
+const COMMAND_LIMIT: Duration = Duration::from_secs(30);
+
+/// The error for a command that had no answer within `limit`.
+fn no_answer(limit: Duration) -> String {
+    format!(
+        "no answer to the command within {:.1} s",
+        limit.as_secs_f64()
+    )
+}
 
 /// How a target answered a task management request: a response code (RFC 7143 11.6.1: 0 function
 /// complete, 1 task does not exist, 5 not supported, 255 rejected), or a Reject PDU with its reason.
@@ -38,8 +47,8 @@ pub struct Session {
     max_cmd_sn: u32,
     /// The 8-byte LUN field every command carries (`Path::lun_field`); 0 unless `for_lun` set it.
     lun: u64,
-    /// When the command in progress must have an answer by. Reads wait no longer than this.
-    deadline: Option<Instant>,
+    /// When the command in progress must have an answer by, and the wait that set it. Reads wait no longer.
+    deadline: Option<(Instant, Duration)>,
     /// The lane tier of this portal from its ALUA state, read when the session opened.
     pub access_tier: Option<u8>,
     /// Reused for every outgoing PDU, so a command allocates nothing once warm.
@@ -154,15 +163,12 @@ impl Session {
         crate::watchdog::beat(&[]);
         // Each read waits no longer than the command in progress has left, so a silent target fails the
         // command within COMMAND_LIMIT rather than holding it.
-        let wait = match self.deadline {
-            Some(d) => d.saturating_duration_since(Instant::now()),
-            None => COMMAND_LIMIT,
+        let (wait, limit) = match self.deadline {
+            Some((d, limit)) => (d.saturating_duration_since(Instant::now()), limit),
+            None => (COMMAND_LIMIT, COMMAND_LIMIT),
         };
         if wait.is_zero() {
-            return Err(format!(
-                "no answer to the command within {} s",
-                COMMAND_LIMIT.as_secs()
-            ));
+            return Err(no_answer(limit));
         }
         let _ = self.stream.set_read_timeout(Some(wait));
         let mut bhs = [0u8; BHS_LEN];
@@ -275,13 +281,11 @@ impl Session {
         self.poll_until(None)
     }
 
-    /// `poll`, giving up with an error once `wait` has passed. A read that times out in the middle of a PDU
-    /// leaves the stream unframed, so the caller takes the session down rather than polling it again.
+    /// `poll`, giving up with an error once `wait` has passed, however many PDUs arrive meanwhile. A read
+    /// that times out in the middle of a PDU leaves the stream unframed, so the caller takes the session down
+    /// rather than polling it again.
     pub fn poll_within(&mut self, wait: Duration) -> Result<Done> {
-        if wait >= COMMAND_LIMIT {
-            return self.poll();
-        }
-        let deadline = Instant::now() + wait;
+        let deadline = (Instant::now() + wait, wait);
         self.deadline = Some(deadline);
         let done = self.poll_until(Some(deadline));
         self.deadline = None;
@@ -289,13 +293,12 @@ impl Session {
     }
 
     /// `poll`, giving up once `deadline` has passed.
-    fn poll_until(&mut self, deadline: Option<Instant>) -> Result<Done> {
+    fn poll_until(&mut self, deadline: Option<(Instant, Duration)>) -> Result<Done> {
         loop {
-            if deadline.is_some_and(|d| Instant::now() > d) {
-                return Err(format!(
-                    "no answer to the command within {} s",
-                    COMMAND_LIMIT.as_secs()
-                ));
+            if let Some((at, limit)) = deadline
+                && Instant::now() > at
+            {
+                return Err(no_answer(limit));
             }
             let bhs = self.recv()?;
             let itt = pdu::be32(&bhs, 16);
@@ -452,7 +455,7 @@ impl Session {
             None => (read.as_mut_ptr(), read.len()),
         };
         // SAFETY: `buf` and `len` describe `read` or `write`, which live until the wait below returns.
-        let deadline = Instant::now() + COMMAND_LIMIT;
+        let deadline = (Instant::now() + COMMAND_LIMIT, COMMAND_LIMIT);
         self.deadline = Some(deadline);
         let result = unsafe { self.submit(cdb, 0, buf, len, write.is_some()) }.and_then(|()| {
             loop {

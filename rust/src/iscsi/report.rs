@@ -27,7 +27,7 @@ pub fn identity_differences(results: &[Result<Collected>]) -> Vec<String> {
         .collect()
 }
 
-fn designator_kind(kind: u8) -> String {
+pub(super) fn designator_kind(kind: u8) -> String {
     match kind {
         1 => "T10".into(),
         2 => "EUI64".into(),

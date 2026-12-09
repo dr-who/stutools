@@ -16,6 +16,7 @@ pub struct Path {
 
 impl Path {
     /// A local disk: no portal, and the device in place of the target name.
+    #[cfg(target_os = "linux")]
     pub fn local(device: &str) -> Path {
         Path {
             portal: String::new(),
@@ -41,7 +42,17 @@ impl Path {
     }
 }
 
-/// Parses `HOST[:PORT]/IQN[/LUN]`. The IQN never contains a slash, so slashes separate the parts.
+/// The highest LUN a path can name: flat space addressing (SAM-6 4.7.7) carries 14 bits.
+pub const MAX_LUN: u16 = 0x3fff;
+
+/// Whether `name` is an iSCSI name: an iqn., eui. or naa. name (RFC 7143 4.2.7.1).
+pub fn is_iscsi_name(name: &str) -> bool {
+    ["iqn.", "eui.", "naa."]
+        .iter()
+        .any(|p| name.len() > p.len() && name.starts_with(p))
+}
+
+/// Parses `HOST[:PORT]/IQN[/LUN]`. An iSCSI name never contains a slash, so slashes separate the parts.
 pub fn parse_path(text: &str) -> Result<Path> {
     let refused = || format!("--iscsi takes HOST[:PORT]/IQN[/LUN], not {text}");
     let (portal, rest) = text.split_once('/').ok_or_else(refused)?;
@@ -49,8 +60,13 @@ pub fn parse_path(text: &str) -> Result<Path> {
         Some((target, lun)) => (target, lun.parse::<u16>().map_err(|_| refused())?),
         None => (rest, 0),
     };
-    if portal.is_empty() || !target.starts_with("iqn.") {
+    if portal.is_empty() || !is_iscsi_name(target) {
         return Err(refused());
+    }
+    if lun > MAX_LUN {
+        return Err(format!(
+            "{text}: LUN {lun} is past {MAX_LUN}, the highest LUN spit can address"
+        ));
     }
     Ok(Path {
         portal: portal.to_string(),
@@ -79,5 +95,15 @@ mod tests {
         assert_eq!(big.lun_field(), 0x412c_0000_0000_0000);
         assert!(parse_path("h/iqn.a/x").is_err());
         assert!(parse_path("h/iqn.a/70000").is_err());
+        assert!(parse_path("h/iqn.a/16384").is_err());
+        assert_eq!(parse_path("h/iqn.a/16383").unwrap().lun, MAX_LUN);
+    }
+
+    #[test]
+    fn eui_and_naa_names_are_iscsi_names() {
+        assert!(parse_path("h/eui.02004567A425678D").is_ok());
+        assert!(parse_path("h/naa.52004567BA64678D").is_ok());
+        assert!(parse_path("h/nqn.2014-08.org.nvmexpress:x").is_err());
+        assert!(parse_path("h/iqn.").is_err());
     }
 }

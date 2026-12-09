@@ -2,6 +2,62 @@
 
 use super::Backend;
 
+/// The iSCSI and NVMe/TCP examples, printed by -h and by --help all.
+const NETWORK: &str = r#"iSCSI and NVMe/TCP: spit is the client (initiator). A report or workload uses
+one LUN, through one or more paths.
+  --target NAME   the storage target: iqn., eui. or naa. (iSCSI), nqn. (NVMe)
+  --portal HOST[:PORT]  where to connect; port 3260 (NVMe/TCP: 4420)
+  --lun N         the LUN within an iSCSI target (default 0)
+  --nsid N        the NVMe namespace (default: the subsystem's first)
+  --iscsi-initiator IQN  spit's own name, to admit on the target (default:
+                  /etc/iscsi/initiatorname.iscsi or iqn.2026-11.spit:HOSTNAME)
+Names and portals combine: every --target at every --portal, so two names and
+two portals are four paths. --iscsi HOST/IQN[/LUN] adds one exact path.
+  T=iqn.2026-10.com.example:lun I=iqn.2026-11.com.example   # used below
+
+Find targets, inspect one (no data read or written), read it:
+  spit --iscsi 10.0.0.1          # list the targets an iSCSI portal reports
+  spit --nvme 10.0.0.5:8009      # list the subsystems (NVMe/TCP discovery)
+  spit --target $T --portal 10.0.0.1      # inspect: identity, ALUA, digests
+  spit --target $T --portal 10.0.0.1 -c rs0k4q32j4 -t 5    # random 4 KiB reads
+  spit --target nqn.2026-10.com.example:subsys --portal 10.0.0.5 -c rs0k4 -t 5
+
+One LUN through three portals, as a host sees an active/active/active target.
+Without -c spit inspects every path; with -c it spreads the requests over them,
+and -v reads back every block written, after the run. A path that reaches a
+different LUN (VPD 0x83) stops spit before any I/O.
+  spit --target $T --portal 10.0.0.1,10.0.0.2,10.0.0.3      # a column per path
+  spit --target $T --portal 10.0.0.1,10.0.0.2,10.0.0.3 -c rws0k4q32j8 -t 60 -v
+  spit --target $T --portal 10.0.0.1,10.0.0.2 --policy fastest -c rs0k4 -t 30
+--policy picks among the paths in the best ALUA state (optimized, else
+non-optimized, never standby): rr round robin (default), rrr reverse round
+robin, random (seeded by -R), fastest (lowest recent average latency).
+
+Other ways to name the paths; each command still opens one LUN:
+  spit --target $T,iqn.2026-10.com.example:alias --portal 10.0.0.1,10.0.0.2
+  spit --target $T --portal 10.0.0.1:3261 --lun 1 -c rs0k64 -t 10
+  spit --iscsi 10.0.0.1/$T/1 --iscsi 10.0.0.2:3261/$T/1 -c rs0k64 -t 10
+  spit --iscsi 10.0.0.1/$T,4 -c rs0k4q32j4 -t 30     # 4 sessions on 1 portal
+For several LUNs, run one spit per LUN.
+
+Logging in (spit prints the initiator name it uses):
+  spit --target $T --portal 10.0.0.1 --iscsi-initiator $I:host1
+  spit --target $T --portal 10.0.0.1 --chap-user alice --chap-secret-file FILE
+  spit --target $T --portal 10.0.0.1 -c rs0k4 -t 1 -d 20  # print 20 commands
+
+Test against RFC 7143, SPC and SBC. Use test LUNs: the cases write data and
+try to put it back, reset the LUN, take reservations and move ALUA states.
+A bare portal tests LUN 0 of every target it lists, at every address listed.
+  spit --iscsi 10.0.0.1 --compliance
+  spit --target $T --portal 10.0.0.1,10.0.0.2 --compliance --scsilevel 3..6
+  spit --target $T --portal 10.0.0.1 --compliance --compliance-report r.adoc
+  spit --iscsi 10.0.0.1/$T --compliance --iscsi-initiator $I:a,$I:b,$I:c
+
+Hold a reservation across a fault and check it from a second initiator (the
+holder reads status, release or quit from its input):
+  spit --target $T --portal 10.0.0.1 --iscsi-initiator $I:a --hold 1
+  spit --target $T --portal 10.0.0.2 --iscsi-initiator $I:b --hold-probe"#;
+
 /// The short overview printed by -h and by a bare run.
 pub(super) fn help() {
     println!("spit {} - Stu's I/O tester", env!("CARGO_PKG_VERSION"));
@@ -17,16 +73,7 @@ Run workloads on a block device or file (-c the workload, -t the seconds):
   spit -f /dev/sdb -c rws0k64q16j8 -t 30       # 64 KiB read/write: overwrites
   spit -f scratch.img -G 16MiB -c ws1k4q32j4x1 -v   # write once, verify
 
-Discover the targets on a host[:port] (--nvmeof and --scsi work too):
-  spit --nvme 10.0.0.5     # port 4420 -> nqn.2026-10.com.example:subsys
-  spit --iscsi 10.0.0.5    # port 3260 -> iqn.2026-10.com.example:lun
-
-Connect to a target and run a workload:
-  spit --nvme 10.0.0.5/nqn.2026-10.com.example:subsys -c rs0k4q32j4 -t 5
-  spit --iscsi 10.0.0.5/iqn.2026-10.com.example:lun -c rs0k4q32j4 -t 5
-
-Test every target on the hosts against the iSCSI and NVMe standards:
-  spit --iscsi 10.0.0.5 --nvme 10.0.0.6 --compliance
+{NETWORK}
 
 App modes (each prints its report when it ends, or on Ctrl-C):
   spit -F /mnt/cctv --cctv 100,5,24     # 100 cameras, 5 Mbit/s, kept 24 h
@@ -34,7 +81,8 @@ App modes (each prints its report when it ends, or on Ctrl-C):
 
 More help:
   spit --help all      every option, workload token and backend
-  spit --version       print the version"#
+  spit --version       print the version"#,
+        NETWORK = NETWORK
     );
 }
 pub(super) fn help_all() {
@@ -77,26 +125,46 @@ TARGETS AND RUN LIMITS
                   average bytes per I/O, cumulative GiB
   --recreate      permit enlargement of an existing writable regular file
 
-NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself)
+NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself; one LUN per run)
+  --target NAME[,NAME...]
+                  the storage target: iqn., eui. and naa. names are iSCSI,
+                  nqn. names NVMe/TCP subsystems; repeatable
+  --portal HOST[:PORT][,HOST[:PORT]...]
+                  where to connect; PORT defaults to 3260 (iSCSI) or 4420
+                  (NVMe/TCP); IPv6 as [ADDR]:PORT, quoted in zsh; repeatable.
+                  Every --target is opened at every --portal: two names and
+                  two portals are four paths. Every path must reach the same
+                  LUN (VPD 0x83 for iSCSI, and the same size) or spit stops
+                  before any I/O; to pair names and portals, use --iscsi
+  --lun N         the LUN within an iSCSI target (0 to 16383, default 0)
+  --nsid N        the NVMe namespace ID (1 or more; default: the
+                  subsystem's first active namespace)
   --iscsi HOST[:PORT]
-                  list the targets a portal reports (SendTargets discovery);
-                  PORT defaults to 3260 (4420 for --nvme)
+                  list the targets a portal reports (SendTargets discovery)
   --iscsi HOST[:PORT]/IQN[/LUN][,N]
-                  report on a target, or run -c workloads over it; LUN
-                  defaults to 0; N connections; repeat for several paths
+                  one exact path, opened as N sessions (each its own ISID
+                  and one TCP connection); repeat for several paths; mixes
+                  with --target and --portal
   --nvme HOST[:PORT]
-                  list the subsystems a discovery controller reports
+                  list the subsystems a discovery controller reports; PORT
+                  defaults to 4420, where Linux nvmet also answers
+                  discovery; the standard NVMe/TCP discovery port is 8009
   --nvme HOST[:PORT]/NQN[/NSID][,N]
-                  identify a subsystem, or run -c workloads over it
+                  one exact NVMe/TCP path, opened as N connections
   --scsi, --nvmeof  the same as --iscsi and --nvme
+                  with paths and no -c, spit inspects each path (identity,
+                  ALUA state, digests; no data read or written) and says
+                  whether they are one LUN
   --iscsi-initiator IQN[,IQN2[,IQN3]]
-                  the name spit logs in with; default: InitiatorName in
-                  /etc/iscsi/initiatorname.iscsi, else iqn.2026-11.spit:HOST;
+                  spit's own name, the one to admit on the target; default:
+                  InitiatorName in /etc/iscsi/initiatorname.iscsi, else
+                  iqn.2026-11.spit:HOSTNAME (the same every run; printed);
                   --compliance tests reservations between two hosts with IQN2;
                   IQN3 is the unregistered port C, a different initiator from IQN2
                   (without it C shares IQN2's name and differs only by ISID)
   --chap-user NAME, --chap-secret-file FILE
-                  CHAP login; the secret is read from the file
+                  CHAP login; the secret is read from FILE, which must be
+                  mode 0600 or stricter
   --chap-target-user NAME, --chap-target-secret-file FILE
                   the name and secret spit expects back for mutual CHAP
                   (--compliance); the secret is read from the file
@@ -104,7 +172,18 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself)
                   a second initiator name and secret, to check a target
                   that keeps a different secret per initiator name
   --policy rr|rrr|random|fastest
-                  how a workload over several paths picks one (default rr)
+                  how a workload picks each request's path, among the paths
+                  in the best ALUA state (optimized, else non-optimized;
+                  never standby, unavailable or transitioning; a target
+                  without ALUA counts as optimized): rr round robin in the
+                  order given (default), rrr round robin in reverse order,
+                  random (seeded by -R), fastest (the lowest recent average
+                  completion latency, after one request on each path). A
+                  path whose connection drops leaves the rotation, its
+                  requests are re-sent on another, and it reconnects after 3 s.
+                  iSCSI waits: connect and each login answer 15 s; a command
+                  3 s when another path can take it, else 30 s, then its path
+                  reconnects; no usable path for 120 s ends the run
   --compliance    test every target the --iscsi and --nvme hosts report (or
                   each HOST/IQN, HOST/NQN given), and each -f /dev/... disk
                   (SAS or SCSI through SG_IO, opened O_EXCL; a multipath
@@ -126,6 +205,24 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself)
                   scores, a chapter per level (make a PDF with
                   asciidoctor-pdf OUT)
   -d N            print the first N commands sent to the paths
+  --fault-lba LBA with --compliance: a block made unreadable on the backing
+                  store (fault injection); each LUN tested must answer a READ
+                  of it with MEDIUM ERROR (SBC-3 4.18.1)
+  --hold TYPE     log in to the first path, register a key and take a
+                  persistent reservation of TYPE (1 WE, 3 EA, 5 WE-RO, 6 EA-RO,
+                  7 WE-AR, 8 EA-AR), then read commands from stdin: status,
+                  release, quit (CLEAR, log out); a killed spit leaves the
+                  reservation on the target, for fault scenarios; no CHAP
+  --hold-probe    log in to the first path, print the reservation holder and
+                  the registered keys, and log out; no CHAP
+  --destructive, --power-cycle CMD
+                  lab only, with --compliance, and only on the designated
+                  test LUN (a target whose name ends in :spit-pr-ram, LUN 0):
+                  the FORMAT UNIT cases; the APTPL and power-loss cases, CMD
+                  being what restarts the target, e.g. 'systemctl restart target'
+
+EXAMPLES: iSCSI AND NVMe/TCP
+{NETWORK}
 
 WORKLOAD TOKENS (whitespace allowed inside a quoted workload)
   r / w / rw      reads / writes / 50:50 mix; rrw means 2:1 reads:writes
@@ -162,7 +259,10 @@ APPLICATION MODES (instead of -c)
                   runs until the file system is full, then reports; Ctrl-C reports early
 
 VERIFICATION, RESOURCES AND DIAGNOSTICS
-  -v              read back each write; verification reads are not workload ops
+  -v              after the run, read back every block written and check it,
+                  outside the measured time. Ctrl-C ends the workload and the
+                  check still runs; a second Ctrl-C stops the check. The v
+                  workload token reads each write back as soon as it completes
   -R SEED         repeatable random seed (default 1)
   -S FILE         positions: byte-offset R|W byte-length, one per line
   -p WORKLOAD     precondition first (one worker; defaults to ws1x1)
@@ -222,6 +322,7 @@ for those workflows. See README.md and man spit. Invalid/incomplete I/O fails.
 "Premature optimization is the root of all evil." - Donald Knuth
 "There is no Rule 6." - Rob Pike
 Bring back Pluto as a planet."#,
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        NETWORK = NETWORK
     );
 }

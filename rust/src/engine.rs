@@ -6,6 +6,7 @@ use crate::{
     cli::{Backend, Config, Workload},
     io::{self, Failure, Next, Queue, Request},
     pattern,
+    written::Written,
 };
 use std::{
     cell::RefCell,
@@ -44,7 +45,8 @@ struct Plan {
     backend: Backend,
     timeout: f64,
     duration: Option<f64>,
-    verify: bool,
+    /// `-v`: after the run, read back every block this worker wrote and check it.
+    post_verify: bool,
     errors: u64,
     max_len: usize,
     position_capacity: usize,
@@ -74,6 +76,24 @@ struct Stats {
     inflight_max: u64,
     inflight_area_ns: u128,
     inflight_time_ns: u128,
+    post: PostVerify,
+}
+
+/// `-v`'s read-back after the run.
+#[derive(Default, Clone, Copy)]
+struct PostVerify {
+    /// Workers that had a map of what they wrote.
+    workers: u64,
+    /// Bytes the workers' maps hold as written, and the bytes and reads checked of them.
+    written: u64,
+    bytes: u64,
+    reads: u64,
+    /// Grains whose contents were wrong.
+    incorrect: u64,
+    seconds: f64,
+    /// Workers whose read-back a further Ctrl-C stopped, or that a failed run kept from starting.
+    stopped: u64,
+    skipped: u64,
 }
 impl Stats {
     fn complete(&mut self, request: Request, measured: bool) {
@@ -149,6 +169,8 @@ struct Outcome {
     retained: bool,
 }
 struct StartGate {
+    /// Whether a worker has said that `-v`'s read-back is starting.
+    announced: AtomicBool,
     ready: Barrier,
     failed: AtomicBool,
     start: OnceLock<Instant>,
@@ -157,6 +179,7 @@ struct StartGate {
 impl StartGate {
     fn new(workers: usize) -> Self {
         Self {
+            announced: AtomicBool::new(false),
             ready: Barrier::new(workers),
             failed: AtomicBool::new(false),
             start: OnceLock::new(),
@@ -349,6 +372,7 @@ pub fn run(c: Config) -> Result<Summary> {
     let specs = target_specs(&c, &paths);
     let budget = memory_budget(&c, &specs, &records)?;
     let checked = check_targets(&c, specs, &records)?;
+    let budget = written_maps(&c, budget, &checked, &records)?;
     let table_capacity = table_capacity(&c, &budget, records.len())?;
     let (plans, labels) = build_plans(&c, checked, &records, table_capacity)?;
     let position_bytes = plans
@@ -405,6 +429,41 @@ fn memory_budget(c: &Config, specs: &[Target], records: &[Request]) -> Result<Bu
         pool_bytes,
         worker_count,
     })
+}
+
+/// `-v`: adds each worker's map of written blocks to the fixed pools, so the position tables are sized
+/// from what is left.
+fn written_maps(
+    c: &Config,
+    mut budget: Budget,
+    checked: &[Checked],
+    records: &[Request],
+) -> Result<Budget> {
+    if !c.verify {
+        return Ok(budget);
+    }
+    let mut bytes = 0u64;
+    for t in checked {
+        for (w, index) in &t.target.jobs {
+            if w.unique {
+                continue;
+            }
+            let (start, end) = worker_range(w, *index, t.lo, t.hi, !records.is_empty())?;
+            bytes = bytes.saturating_add(Written::bytes(start, end, w.block));
+        }
+    }
+    budget.pool_bytes = budget.pool_bytes.saturating_add(bytes);
+    let minimum = budget
+        .pool_bytes
+        .saturating_add(budget.worker_count as u64 * std::mem::size_of::<Request>() as u64);
+    if minimum > c.memory {
+        return Err(crate::memory::error(
+            minimum,
+            c.memory,
+            "I/O pools, minimum position tables and -v's map of written blocks",
+        ));
+    }
+    Ok(budget)
 }
 
 /// Validates every target and range before any file is created, resized or written.
@@ -721,7 +780,7 @@ fn build_plans(
                 backend: c.backend,
                 timeout: c.timeout,
                 duration: c.duration,
-                verify: c.verify || w.verify,
+                post_verify: c.verify && !w.unique,
                 errors: c.errors,
                 max_len: w.max_block.max(max_loaded),
                 position_capacity: if records.is_empty() {
@@ -785,7 +844,7 @@ fn run_precondition(
         backend: c.backend,
         timeout: c.timeout,
         duration: None,
-        verify: c.verify,
+        post_verify: c.verify && !pre.unique,
         errors: c.errors,
         max_len: pre.max_block,
         position_capacity: ((c.memory
@@ -796,6 +855,13 @@ fn run_precondition(
     let out = worker(plan, Arc::new(StartGate::new(1)), 0);
     if let Some(e) = out.error {
         return Err(format!("precondition {}: {e}", path.display()));
+    }
+    if out.stats.incorrect > 0 {
+        return Err(format!(
+            "precondition {}: {} blocks read back with wrong contents",
+            path.display(),
+            out.stats.incorrect
+        ));
     }
     Ok(())
 }
@@ -872,6 +938,15 @@ fn aggregate(
         total.inflight_time_ns += s.inflight_time_ns;
         total.completed_reads += s.completed_reads;
         total.completed_writes += s.completed_writes;
+        let (a, b) = (&mut total.post, s.post);
+        a.workers += b.workers;
+        a.written += b.written;
+        a.bytes += b.bytes;
+        a.reads += b.reads;
+        a.incorrect += b.incorrect;
+        a.seconds = a.seconds.max(b.seconds);
+        a.stopped += b.stopped;
+        a.skipped += b.skipped;
         if let Some(e) = out.error {
             let context = format!(
                 "worker {} target {}: {e}",
@@ -911,7 +986,7 @@ fn report(c: &Config, total: Stats, mut error: Option<String>) -> Result<Summary
         total.write_bytes as f64 / 1048576. / seconds,
         (total.reads + total.writes) as f64 / seconds,
         total.allocations,
-        total.verified
+        total.verified + total.post.reads
     );
     if total.inflight_time_ns > 0 {
         println!(
@@ -941,11 +1016,17 @@ fn report(c: &Config, total: Stats, mut error: Option<String>) -> Result<Summary
     if let Some(e) = error {
         return Err(e);
     }
-    if c.verify || c.jobs.iter().any(|w| w.verify || w.write_verify) {
+    if c.jobs.iter().any(|w| w.verify || w.write_verify) {
         eprintln!(
             "verification: checked {}, incorrect {}",
-            total.verified, total.incorrect
+            total.verified,
+            total.incorrect - total.post.incorrect
         );
+    }
+    if c.verify {
+        post_verify_report(c, &total.post);
+    }
+    if c.verify || c.jobs.iter().any(|w| w.verify || w.write_verify) {
         for offset in &total.incorrect_offsets[..total.incorrect_offsets_len as usize] {
             eprintln!("*error* verification mismatch: wrong contents at offset {offset}");
         }
@@ -974,6 +1055,44 @@ fn report(c: &Config, total: Stats, mut error: Option<String>) -> Result<Summary
         seconds,
         latencies_us: total.latencies_us,
     })
+}
+/// `-v`'s line: how much was read back of what was written, and what stopped it short.
+fn post_verify_report(c: &Config, p: &PostVerify) {
+    const MIB: f64 = 1048576.;
+    if p.workers == 0 {
+        if c.jobs.iter().any(|w| w.unique) {
+            eprintln!(
+                "*info* -v: unique-seed (u, U) writes are not read back after the run; U checks them as they go"
+            );
+        }
+        return;
+    }
+    if p.written == 0 && p.skipped == 0 {
+        eprintln!("post-run verify: nothing was written, so nothing was read back");
+        return;
+    }
+    let rate = if p.seconds > 0. {
+        format!(", {:.1} MiB/s", p.bytes as f64 / MIB / p.seconds)
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "post-run verify: read back {:.1} of {:.1} MiB written in {} reads, incorrect {} ({:.2} s{rate})",
+        p.bytes as f64 / MIB,
+        p.written as f64 / MIB,
+        p.reads,
+        p.incorrect,
+        p.seconds
+    );
+    if p.stopped > 0 {
+        eprintln!(
+            "*info* -v: Ctrl-C stopped the read-back; {:.1} MiB written was not checked",
+            (p.written - p.bytes) as f64 / MIB
+        );
+    }
+    if p.skipped > 0 {
+        eprintln!("*info* -v: not read back: the run failed");
+    }
 }
 fn write_pattern(
     buffer: &mut [u8],
@@ -1036,7 +1155,8 @@ fn worker(p: Plan, barrier: Arc<StartGate>, worker_index: usize) -> Outcome {
     } else {
         run.batches();
     }
-    run.finish(guard)
+    run.stop_clock();
+    run.finish(guard, &barrier.announced)
 }
 
 /// One worker's measured run: its queue and position generator, the limits it runs under, and
@@ -1058,7 +1178,9 @@ struct Run {
     work: Workload,
     seed: u64,
     reusable: bool,
-    verify: bool,
+    /// `-v`: the blocks this worker's writes covered, read back after the run.
+    written: Option<Written>,
+    max_len: usize,
     errors: u64,
     record_latency: bool,
     duration: Option<f64>,
@@ -1111,6 +1233,8 @@ struct Stream<'a> {
     /// Requests taken from the source but not yet handed out, newest last: each overlaps something that
     /// must finish first, so it waits its turn.
     held: Vec<Request>,
+    /// `-v`: where completed writes are recorded, to be read back after the run.
+    written: Option<&'a mut Written>,
     /// Slot `i`'s buffer begins `i * stride` bytes past `base`.
     base: *mut u8,
     stride: usize,
@@ -1189,6 +1313,11 @@ impl Stream<'_> {
             self.stats.verified += 1;
         } else if request.write && self.read_back && !self.race {
             self.due.push_back(read_back_of(&request));
+        }
+        if request.write
+            && let Some(written) = self.written.as_mut()
+        {
+            written.mark(request.offset, request.len);
         }
         // A read-back that completes after the limit is verification outside the workload's counts.
         let is_read_back = request.verify && !request.write;
@@ -1403,8 +1532,7 @@ impl Run {
         // batch. Verify, alternate, rate and duty stream too: verification reads back each write as it
         // completes, and pacing waits inside the source.
         let batch_only = p.work.flush;
-        let needs_stream = p.verify
-            || p.work.verify
+        let needs_stream = p.work.verify
             || p.work.write_verify
             || p.work.alternate
             || p.work.rate.is_some()
@@ -1417,6 +1545,10 @@ impl Run {
             || cfg!(any(windows, target_os = "macos", target_os = "freebsd"));
         let (wv_lo, wv_hi) = (p.lo, p.hi);
         let depth = queue.requests.len();
+        // Allocated here, before the clock starts: marking it during the run never allocates.
+        let written = p
+            .post_verify
+            .then(|| Written::new(p.lo, p.hi, p.work.block));
         Ok(Self {
             wv_lo,
             wv_hi,
@@ -1432,7 +1564,8 @@ impl Run {
             work: p.work,
             seed: p.seed,
             reusable,
-            verify: p.verify,
+            written,
+            max_len: p.max_len,
             errors: p.errors,
             record_latency: p.record_latency,
             duration,
@@ -1478,7 +1611,7 @@ impl Run {
     /// Streams the run: the backend keeps the queue full, asking `source` for each free slot and reporting
     /// each completion to `finish`. Writes that verify are read back as soon as they complete.
     fn stream(&mut self) {
-        let read_back = self.verify || self.work.verify || self.work.write_verify;
+        let read_back = self.work.verify || self.work.write_verify;
         // `V` lets a read-back overtake its write only across more than one endpoint; on one it waits, as `v` does.
         let race = read_back && self.work.write_verify_race && self.queue.endpoints() > 1;
         self.queue.set_race(race);
@@ -1507,6 +1640,7 @@ impl Run {
             in_flight: std::mem::take(&mut self.flight),
             due: std::mem::take(&mut self.owed),
             held: std::mem::take(&mut self.held),
+            written: self.written.as_mut(),
             base: self.queue.arena_base(),
             stride: self.queue.stride(),
         });
@@ -1579,6 +1713,11 @@ impl Run {
                 if r.write && self.work.verify && !self.work.write_verify {
                     self.generated.written(self.index + i as u64);
                 }
+                if r.write
+                    && let Some(written) = self.written.as_mut()
+                {
+                    written.mark(r.offset, r.len);
+                }
                 let measured = self
                     .duration
                     .is_none_or(|seconds| self.start.elapsed().as_secs_f64() < seconds);
@@ -1606,10 +1745,6 @@ impl Run {
                 break;
             }
             self.verify_reads(count);
-            if self.error.is_some() {
-                break;
-            }
-            self.verify_compacted_writes(count);
             if self.error.is_some() {
                 break;
             }
@@ -1720,40 +1855,108 @@ impl Run {
         }
     }
 
-    /// With `--verify` on a write-only workload, reads back the batch's writes using the same pool.
-    fn verify_compacted_writes(&mut self, count: usize) {
-        if !self.verify || self.work.verify {
+    /// Ends the measured time: what follows (pending checks, `-v`'s read-back) is outside it.
+    fn stop_clock(&mut self) {
+        let elapsed = self.start.elapsed().as_secs_f64();
+        self.stats.seconds = self
+            .duration
+            .map_or(elapsed, |seconds| elapsed.min(seconds));
+    }
+
+    /// `-v`: reads back every block this worker's writes covered, in runs of up to one slot each, and checks
+    /// what each holds. It runs after the workload, however the workload stopped. The Ctrl-C that ends the
+    /// workload does not end it; the next one does. A run that failed is not read back: its queue may be
+    /// unusable, and its error is the result.
+    fn verify_written(&mut self, announced: &AtomicBool) {
+        let Some(written) = self.written.take() else {
+            return;
+        };
+        let post = &mut self.stats.post;
+        post.workers = 1;
+        post.written = written.total();
+        if self.error.is_some() {
+            post.skipped = 1;
+            self.written = Some(written);
             return;
         }
-        // Reuse the pool for verification, compacting only writes into its front.
-        let mut n = 0;
-        for i in 0..count {
-            let r = self.queue.requests[i];
-            if r.write {
-                self.queue.requests[n] = Request { write: false, ..r };
-                n += 1;
+        // The workload's progress lines end here.
+        if let Some(counter) = counter(&self.progress) {
+            counter.finish();
+        }
+        self.queue.observer = None;
+        let signals = crate::signals::COUNT.load(Ordering::Relaxed);
+        let stop_at = if signals == 0 { 1 } else { 2 };
+        if post.written > 0 && !announced.swap(true, Ordering::Relaxed) {
+            if signals > 0 {
+                eprintln!(
+                    "*info* -v: reading back what was written before Ctrl-C; Ctrl-C again stops the check"
+                );
+            } else {
+                eprintln!("*info* -v: reading back every block written; Ctrl-C stops the check");
             }
         }
-        if n == 0 {
-            return;
-        }
-        if let Err(e) = self.queue.execute(n, self.errors, |_, _| {}) {
-            self.error = Some(e);
-            return;
-        }
-        for i in 0..n {
-            let r = self.queue.requests[i];
-            if !check_pattern(
-                self.queue.buffer(i),
-                r,
-                &self.work,
-                self.seed,
-                &self.template,
-            ) {
-                self.record_incorrect(r.offset);
+        let started = Instant::now();
+        let grain = written.grain();
+        let chunk = (self.max_len as u64 / grain * grain).max(grain) as usize;
+        let depth = self.queue.requests.len();
+        let mut from = 0;
+        loop {
+            if crate::signals::COUNT.load(Ordering::Relaxed) >= stop_at {
+                self.stats.post.stopped = 1;
+                break;
             }
-            self.stats.verified += 1;
+            let mut count = 0;
+            while count < depth {
+                let Some((offset, len)) = written.next_run(from, chunk) else {
+                    break;
+                };
+                self.queue.requests[count] = Request {
+                    offset,
+                    len,
+                    write: false,
+                    verify: true,
+                    seed: 0,
+                    state: 0,
+                };
+                from = offset + len as u64;
+                count += 1;
+            }
+            if count == 0 {
+                break;
+            }
+            if let Err(e) = self.queue.execute(count, self.errors, |_, _| {}) {
+                self.error = Some(e);
+                break;
+            }
+            for i in 0..count {
+                let request = self.queue.requests[i];
+                if !check_pattern(
+                    self.queue.buffer(i),
+                    request,
+                    &self.work,
+                    self.seed,
+                    &self.template,
+                ) {
+                    // Name each wrong grain, not just the run that held it.
+                    for at in (0..request.len).step_by(grain as usize) {
+                        let part = Request {
+                            offset: request.offset + at as u64,
+                            len: grain as usize,
+                            ..request
+                        };
+                        let buffer = &self.queue.buffer(i)[at..at + grain as usize];
+                        if !check_pattern(buffer, part, &self.work, self.seed, &self.template) {
+                            self.stats.post.incorrect += 1;
+                            count_incorrect(&mut self.stats, part.offset);
+                        }
+                    }
+                }
+                self.stats.post.reads += 1;
+                self.stats.post.bytes += request.len as u64;
+            }
         }
+        self.stats.post.seconds = started.elapsed().as_secs_f64();
+        self.written = Some(written);
     }
 
     /// Reads back the writes whose metadata check was still pending when the limit ended the run.
@@ -1795,12 +1998,9 @@ impl Run {
     }
 
     /// Closes the queue and returns what was measured. `guard` covers everything after the start
-    /// gate, so the allocation count includes the pending checks.
-    fn finish(mut self, guard: allocation::Guard) -> Outcome {
-        let elapsed = self.start.elapsed().as_secs_f64();
-        self.stats.seconds = self
-            .duration
-            .map_or(elapsed, |seconds| elapsed.min(seconds));
+    /// gate, so the allocation count includes the pending checks. `-v`'s read-back comes after the count:
+    /// it is not the workload's hot path, and a backend may record each of its reads' latency.
+    fn finish(mut self, guard: allocation::Guard, announced: &AtomicBool) -> Outcome {
         // A time/byte/operation limit may end between a write and its scheduled
         // metadata read. Complete those checks outside the workload counters.
         if self.work.verify && self.error.is_none() {
@@ -1808,8 +2008,9 @@ impl Run {
         }
         self.stats.publish(counter(&self.progress));
         self.stats.allocations = guard.count();
-        self.stats.submit_errors = self.queue.submit_errors;
         drop(guard);
+        self.verify_written(announced);
+        self.stats.submit_errors = self.queue.submit_errors;
         if let Some(counter) = counter(&self.progress) {
             counter.finish();
         }

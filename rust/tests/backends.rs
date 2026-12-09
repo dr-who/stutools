@@ -1111,3 +1111,82 @@ fn io_failure_names_target_operation_offset_and_length() {
         "{error}"
     );
 }
+
+#[test]
+fn v_reads_back_every_block_after_the_run_and_fails_on_wrong_data() {
+    let t = Target::new();
+    let out = t.run(&["--backend", "pagecache", "-c", "ws1k4q8x1", "-v", "-s", "0"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "post-run verify: read back 1.0 of 1.0 MiB written in 256 reads, incorrect 0"
+        ),
+        "{stderr}"
+    );
+    // Two jobs write the same blocks with different seeds: each finds the other's data in some of them.
+    let out = t.run(&[
+        "--backend",
+        "pagecache",
+        "-c",
+        "ws1k4q1x1R1",
+        "-c",
+        "ws1k4q1x1R2",
+        "-v",
+        "-s",
+        "0",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("verification mismatch"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_the_workload_and_v_still_reads_back_what_was_written() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let t = Target::new();
+    let child = Command::new(env!("CARGO_BIN_EXE_spit"))
+        .arg("-f")
+        .arg(&t.0)
+        .args([
+            "--backend",
+            "pagecache",
+            "-c",
+            "ws0k4q8",
+            "-t",
+            "60",
+            "-v",
+            "-s",
+            "0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let start = Instant::now();
+    let mut child = child;
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "spit did not exit after Ctrl-C"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("reading back what was written before Ctrl-C"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("post-run verify: read back 1.0 of 1.0 MiB"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("incorrect 0"), "{stderr}");
+}

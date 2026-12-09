@@ -62,6 +62,13 @@ pub fn run(config: &Config) -> Result<()> {
         .collect();
     #[cfg(target_os = "linux")]
     crate::iscsi::local_disk::cases(&local, levels, &mut cases, &mut untested, &mut devices);
+    // Local disks are reached through SG_IO, which only Linux has; iSCSI and NVMe/TCP work everywhere.
+    #[cfg(not(target_os = "linux"))]
+    untested.extend(local.iter().map(|d| {
+        let why =
+            "local disks are tested through Linux SG_IO; test it over iSCSI instead".to_string();
+        (d.clone(), why)
+    }));
     let rows = judged::rows(&cases, levels);
     let views: Vec<(ScsiLevel, Vec<Case>)> = levels
         .iter()

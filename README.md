@@ -1,27 +1,14 @@
 # stutools 2.0 - spit, now with less C
 
-| Check / convenience | stutools / spit 2.0 | fio | dd | sysbench fileio |
-|---|---|---|---|---|
-| No config file required (yes is a plus!) | **Yes** | Yes | Yes | Yes |
-| Mix, order, block size, queue, workers and passes in one compact argument | **Yes: `ws1k4q32j4x1`** | Separate options | Copy options; no mixed workload engine | Separate options |
-| Create, write and verify a scratch file in one command | **Yes: add `-v`** | Yes, verification options | No built-in data verification | Prepare, then run with validation |
-| Probe io_uring and automatically fall back to libaio on Linux | **Yes** | Select an I/O engine | No async engine selection | Select an I/O mode |
-| Worker hot-path heap-allocation count in the run summary | **Yes: audited every run** | Not a standard summary field | Not a standard summary field | Not a standard summary field |
-| Report throughput and IOPS together | **Yes** | Yes | Throughput; no IOPS summary | Yes |
-
-Spit's party trick is a small command that does useful work. This is a feature
-comparison, not a claim that it beats fio at everything: fio has a much broader
-engine and analysis toolbox. Sources: [fio's manual](https://fio.readthedocs.io/en/latest/fio_doc.html),
-[sysbench fileio](https://github.com/akopytov/sysbench/blob/master/src/tests/fileio/sb_fileio.c),
-and [GNU dd](https://www.gnu.org/software/coreutils/manual/html_node/dd-invocation.html).
-
 > When you find yourself in blocks of trouble,<br>
 > many devs come to me,<br>
 > seeking words of wisdom,<br>
 > don't write in C...
 
 **spit** is Stu's powerful I/O tester: describe a storage workload, run it across
-workers, measure throughput, and check what was written. Version 2.0 introduces
+workers, measure throughput, and check what was written. It is also an iSCSI and
+NVMe/TCP initiator of its own, for driving and testing storage targets over the
+network ([iSCSI and NVMe/TCP testing](#iscsi-and-nvmetcp-testing)). Version 2.0 introduces
 an independent Rust implementation, with Tokio coordinating workers, reusable
 memory pools and no successful worker-loop heap allocations. The original C
 suite lives on as **spitc**, alongside fsfiller and the other utilities.
@@ -84,6 +71,109 @@ spaces: `-c "w s1 k4 q32 j4 x1"`. `X1` instead means one position-table pass.
 `spit --help` explains the tokens and shows the detected default backend.
 `man spit` is the full reference. Output reports completed operations, elapsed
 seconds, MiB/s, IOPS, verification counts and the hot-path allocation count.
+
+## iSCSI and NVMe/TCP testing
+
+spit speaks iSCSI and NVMe/TCP itself, over plain TCP: it needs no OS
+initiator, nothing is mounted, and the target never becomes a local disk. It
+lists a portal's targets, inspects a LUN, runs any workload over one or more
+paths to it, and tests the target against RFC 7143, SAM-6, SPC and SBC.
+
+| Option | What it names |
+|---|---|
+| `--target NAME` | The storage target: an `iqn.`, `eui.` or `naa.` name is iSCSI, an `nqn.` name an NVMe/TCP subsystem |
+| `--portal HOST[:PORT]` | Where to connect; port 3260 for iSCSI, 4420 for NVMe/TCP |
+| `--lun N` | The LUN within an iSCSI target (default 0) |
+| `--nsid N` | The NVMe namespace (default: the subsystem's first active one) |
+| `--iscsi-initiator IQN` | spit's own name, the one to admit on the target. Default: `InitiatorName` in `/etc/iscsi/initiatorname.iscsi`, else `iqn.2026-11.spit:HOSTNAME`, the same every run; spit prints the name it uses |
+
+`--target` and `--portal` take comma lists and repeat, and they combine: every
+target name at every portal, so two names and two portals are four paths.
+`--iscsi HOST/IQN[/LUN]` adds one exact path instead. **A run uses one LUN**,
+through all its paths: every path must reach the same LUN (the same VPD 0x83
+logical unit identifiers, and the same size), or spit stops before any I/O.
+For several LUNs, run one spit per LUN.
+
+```sh
+T=iqn.2026-10.com.example:lun I=iqn.2026-11.com.example
+
+# Find targets, inspect one (no data read or written), then read it.
+spit --iscsi 10.0.0.1                     # the targets an iSCSI portal reports
+spit --nvme 10.0.0.5:8009                 # an NVMe/TCP discovery controller
+spit --target $T --portal 10.0.0.1        # identity, ALUA state, digests
+spit --target $T --portal 10.0.0.1 -c rs0k4q32j4 -t 5
+spit --target nqn.2026-10.com.example:subsys --portal 10.0.0.5 -c rs0k4 -t 5
+
+# One LUN through three portals, as a host sees an active/active/active target:
+# inspect every path, then a verified mixed workload spread over them.
+spit --target $T --portal 10.0.0.1,10.0.0.2,10.0.0.3
+spit --target $T --portal 10.0.0.1,10.0.0.2,10.0.0.3 -c rws0k4q32j8 -t 60 -v
+spit --target $T --portal 10.0.0.1,10.0.0.2 --policy fastest -c rs0k4 -t 30
+
+# Other ways to name the paths; each command still opens one LUN.
+spit --target $T,iqn.2026-10.com.example:alias --portal 10.0.0.1,10.0.0.2
+spit --target $T --portal 10.0.0.1:3261 --lun 1 -c rs0k64 -t 10
+spit --iscsi 10.0.0.1/$T/1 --iscsi 10.0.0.2:3261/$T/1 -c rs0k64 -t 10
+spit --iscsi 10.0.0.1/$T,4 -c rs0k4q32j4 -t 30     # four sessions on one portal
+
+# Logging in: another initiator name, CHAP (the secret file must be mode 0600),
+# and the first 20 commands printed.
+spit --target $T --portal 10.0.0.1 --iscsi-initiator $I:host1
+spit --target $T --portal 10.0.0.1 --chap-user alice --chap-secret-file chap.secret
+spit --target $T --portal 10.0.0.1 -c rs0k4 -t 1 -d 20
+```
+
+With `-c`, requests go to the paths in the best ALUA state (optimized, else
+non-optimized, never standby) by `--policy`: `rr` round robin (the default),
+`rrr` reverse round robin, `random` (seeded by `-R`), or `fastest` (the lowest
+recent average latency). A path whose connection drops leaves the rotation,
+its requests are sent again on another path, and it reconnects after 3 s.
+
+spit waits 15 s for a TCP connect and for each login answer (open-iscsi's
+`login_timeout`). A command gets 3 s when another path can take it over, else
+30 s (the Linux SCSI disk default); then its path is reconnected and the command
+sent again. If no path has been usable for 120 s (open-iscsi's
+`replacement_timeout`), the run fails and names the last error.
+
+`-v` reads back every block written once the workload ends, as C spit does, and
+fails the run on a wrong block. Ctrl-C ends the workload and the check still
+runs over what was written; a second Ctrl-C stops the check. The `v` workload
+token instead reads each write back as soon as it completes.
+`,N` after an `--iscsi` path opens N sessions on it, each with its own ISID.
+
+### Testing a target against the standards
+
+`--compliance` runs the cases of RFC 7143, SAM-6, SPC and SBC (and the NVMe
+base and NVMe-oF specifications), including every command Windows MPIO, NTFS
+and Failover Clustering send, and scores each section. **Use test LUNs:** the
+cases write data near the end of a LUN and try to put it back, reset the LUN,
+take persistent reservations and move ALUA states. A bare portal tests LUN 0 of
+every target it lists, at every address it lists.
+
+```sh
+spit --iscsi 10.0.0.1 --compliance
+spit --target $T --portal 10.0.0.1,10.0.0.2 --compliance --scsilevel 3..6
+spit --target $T --portal 10.0.0.1 --compliance --compliance-report r.adoc
+spit --iscsi 10.0.0.1/$T --compliance --iscsi-initiator $I:a,$I:b,$I:c
+```
+
+Three initiator names let the reservation cases act as three cluster nodes.
+`--compliance-report` also writes an AsciiDoc report (`asciidoctor-pdf r.adoc`
+makes a PDF), and `--scsilevel` judges the same answers at several SPC/SBC
+levels. What each case checks, with its clause, is in
+[rust/iscsi/STANDARDS.md](rust/iscsi/STANDARDS.md).
+
+To see what survives a fault, hold a persistent reservation from one
+initiator, break something (a portal, a session, the target), and look from
+another. The holder reads `status`, `release` or `quit` from its input; a holder
+that is killed leaves its reservation behind, as a crashed host would:
+
+```sh
+spit --target $T --portal 10.0.0.1 --iscsi-initiator $I:a --hold 1
+spit --target $T --portal 10.0.0.2 --iscsi-initiator $I:b --hold-probe
+```
+
+`spit -h` lists these examples, and `man spit` describes every option.
 
 ## Backends, memory and speed
 
@@ -178,7 +268,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Rust 1.85+ is required. Linux also needs a C linker and libaio development files;
+Rust 1.90+ is required. Linux also needs a C linker and libaio development files;
 `rust/install-deps.sh` installs distro prerequisites. See [the Rust guide](rust/README.md)
 for native macOS/Windows build requirements and offline sources.
 FreeBSD also builds Rust spit with Cargo and the portable C backend

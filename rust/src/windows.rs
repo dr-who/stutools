@@ -74,14 +74,14 @@ pub fn validate_target(path: &Path, write: bool) -> crate::Result<()> {
                 path.display()
             ));
         }
-    } else if let Some(d) = drive(path) {
-        if text.len() == 2 || (text.len() == 3 && (text.ends_with('\\') || text.ends_with('/'))) {
-            let fs = filesystem(d).unwrap_or_else(|| "unknown".into());
-            return Err(format!(
-                "{} is a filesystem root ({fs}), not a test file. -F takes a file prefix: create disposable files with -F {d}:\\spit-test -G 1MiB -c ws1x1, then read with -F {d}:\\spit-test -G 1MiB -c rs0. For raw volume reads use -f \\\\.\\{d}: -c rs0 (Administrator required); the volume contains a filesystem. Virtual filesystems may not expose a raw block device",
-                path.display()
-            ));
-        }
+    } else if let Some(d) = drive(path)
+        && (text.len() == 2 || (text.len() == 3 && (text.ends_with('\\') || text.ends_with('/'))))
+    {
+        let fs = filesystem(d).unwrap_or_else(|| "unknown".into());
+        return Err(format!(
+            "{} is a filesystem root ({fs}), not a test file. -F takes a file prefix: create disposable files with -F {d}:\\spit-test -G 1MiB -c ws1x1, then read with -F {d}:\\spit-test -G 1MiB -c rs0. For raw volume reads use -f \\\\.\\{d}: -c rs0 (Administrator required); the volume contains a filesystem. Virtual filesystems may not expose a raw block device",
+            path.display()
+        ));
     }
     Ok(())
 }

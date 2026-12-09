@@ -55,7 +55,11 @@ pub fn parse_path(text: &str) -> Result<session::NvmePath> {
     let nsid = match parts.next() {
         Some(n) => Some(
             n.parse::<u32>()
-                .map_err(|_| format!("--nvmeof {text}: the namespace ID is not a number"))?,
+                .ok()
+                .filter(|&n| n != 0 && n != u32::MAX)
+                .ok_or_else(|| {
+                    format!("--nvmeof {text}: the namespace ID is a number from 1 to 4294967294")
+                })?,
         ),
         None => None,
     };
@@ -100,6 +104,9 @@ mod tests {
         let p = parse_path("127.0.0.1/nqn.example:x/3").unwrap();
         assert_eq!(p.nsid, Some(3));
         assert!(parse_path("127.0.0.1/nqn.example:x/three").is_err());
+        // Namespace ID 0 is not a namespace, and FFFFFFFFh means every namespace (NVMe base 3.2.1.2).
+        assert!(parse_path("127.0.0.1/nqn.example:x/0").is_err());
+        assert!(parse_path("127.0.0.1/nqn.example:x/4294967295").is_err());
     }
 
     #[test]

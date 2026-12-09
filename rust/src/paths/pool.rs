@@ -25,6 +25,12 @@ const RECONNECT_POLL: Duration = Duration::from_millis(20);
 /// being slow. A silently dropped path otherwise holds its commands for the whole session timeout while
 /// the shared queue depth fills up behind them.
 const FAILOVER_AFTER: Duration = Duration::from_secs(3);
+/// How long a command may wait when no other path can take it over: the Linux SCSI disk and NVMe I/O default.
+/// The path is then taken down; it reconnects and the command is sent again.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the pool waits for a path to come back when none can take I/O, before the run fails: open-iscsi's
+/// default replacement_timeout.
+pub const NO_PATH_LIMIT: Duration = Duration::from_secs(120);
 /// Sense bytes kept for a finished command; the same size as the iSCSI session's.
 pub const SENSE_CAPACITY: usize = 64;
 
@@ -143,6 +149,9 @@ pub struct Pool<F: Fabric> {
     in_flight: usize,
     /// The path the last write used. A verify read avoids it.
     last_write_path: Option<usize>,
+    /// Since when no path could take I/O, and why the last path went down or failed to reconnect.
+    no_path_since: Option<Instant>,
+    last_error: Option<String>,
     labels: Vec<String>,
     stats: Vec<PathStats>,
     /// Paths taken out of rotation, with the reason. Reported when the pool closes.
@@ -201,6 +210,8 @@ impl<F: Fabric> Pool<F> {
             slot_inflight: Vec::new(),
             sessions,
             last_write_path: None,
+            no_path_since: None,
+            last_error: None,
             stats,
             failed: Vec::with_capacity(paths.len()),
             geometry,
@@ -265,22 +276,23 @@ impl<F: Fabric> Pool<F> {
         }
     }
 
-    /// How long the pool may wait on path `p` before it must look at the others: the time left before the
-    /// oldest command on `p` has waited `FAILOVER_AFTER`. With no other usable path to fail over to, the
-    /// transport's own command limit applies.
+    /// How long the pool may wait on path `p`: the time left before the oldest command on `p` has waited
+    /// `FAILOVER_AFTER`, when another path could take it over, or `COMMAND_TIMEOUT` when none could.
     fn failover_wait(&self, p: usize) -> Duration {
-        if self.lanes.usable_count() < 2 {
-            return Duration::MAX;
-        }
+        let limit = if self.lanes.usable_count() < 2 {
+            COMMAND_TIMEOUT
+        } else {
+            FAILOVER_AFTER
+        };
         let oldest = (0..self.slot_inflight.len())
             .filter(|&s| self.slot_inflight[s] && self.slot_path[s] == p)
             .map(|s| self.slot_started[s])
             .min();
         match oldest {
-            Some(started) => FAILOVER_AFTER
+            Some(started) => limit
                 .saturating_sub(started.elapsed())
                 .max(Duration::from_millis(1)),
-            None => FAILOVER_AFTER,
+            None => limit,
         }
     }
 
@@ -357,7 +369,12 @@ impl<F: Fabric> Pool<F> {
                     self.stats[path].reconnects += 1;
                     self.lanes.mark_available(path);
                 }
-                Ok(SendOpen(Err(_))) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(SendOpen(Err(e))) => {
+                    self.reconnecting[path] = None;
+                    self.down_at[path] = Some(Instant::now());
+                    self.last_error = Some(e);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
                     self.reconnecting[path] = None;
                     self.down_at[path] = Some(Instant::now());
                 }
@@ -464,7 +481,20 @@ impl<F: Fabric> Pool<F> {
                 let verify_read = req.verify && !req.write;
                 let Some(path) = self.path_with_room(verify_read) else {
                     if self.any_down() {
-                        // Nothing is usable yet: wait for a reconnect, then try again.
+                        // The paths that are up are full: finish their commands, and a down path
+                        // reconnects meanwhile.
+                        if self.in_flight > 0 {
+                            break;
+                        }
+                        // Nothing is usable: wait for a reconnect, then try again, for NO_PATH_LIMIT.
+                        let since = *self.no_path_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= NO_PATH_LIMIT {
+                            return Err(Failure::from(io::Error::other(format!(
+                                "no path to the target could take I/O for {} s; the last error: {}",
+                                NO_PATH_LIMIT.as_secs(),
+                                self.last_error.as_deref().unwrap_or("none reported")
+                            ))));
+                        }
                         std::thread::sleep(RECONNECT_POLL);
                         self.try_reconnect();
                         continue;
@@ -511,6 +541,7 @@ impl<F: Fabric> Pool<F> {
                 self.slot_started[slot] = now;
                 self.slot_path[slot] = path;
                 self.in_flight += 1;
+                self.no_path_since = None;
                 self.stream_stats.change(now, true);
                 if let Some(counter) = observer {
                     counter.submitted(1);
@@ -548,8 +579,11 @@ impl<F: Fabric> Pool<F> {
             }
             let done = match polled {
                 Ok(done) => done,
-                Err(_) => {
-                    // The connection dropped while waiting: take the path down; its commands are re-sent.
+                Err(e) => {
+                    // The connection dropped, or its oldest command waited too long: take the path down;
+                    // its commands are re-sent.
+                    self.last_error = Some(format!("path {p}: {e}"));
+                    crate::allocation::forgive_since(mark);
                     self.disconnect(p);
                     continue;
                 }

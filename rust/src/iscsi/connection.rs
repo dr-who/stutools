@@ -8,11 +8,14 @@ use super::session::Session;
 use crate::Result;
 use crate::paths::lanes;
 use crate::paths::{Done, Fabric, Geometry, Io, Transport};
+use std::sync::Mutex;
 
 /// How the pool opens an iSCSI path: the initiator name, and CHAP where a target asks for it.
 pub struct IscsiFabric {
     initiator: String,
     chap: Option<(String, Vec<u8>)>,
+    /// The LUN the first path reached (its VPD 0x83 logical unit designators) and that path's label.
+    first_lun: Mutex<Option<(String, String)>>,
 }
 
 impl IscsiFabric {
@@ -20,6 +23,39 @@ impl IscsiFabric {
         Self {
             initiator: initiator.to_string(),
             chap: chap.map(|(u, s)| (u.to_string(), s.to_vec())),
+            first_lun: Mutex::new(None),
+        }
+    }
+
+    /// spit opens one LUN per run, so every path, however it is named (another portal, another target name,
+    /// another LUN number), must reach the LUN the first path reached: the same VPD 0x83 designators for
+    /// the logical unit (SPC-3 7.6.3). A LUN that reports none is held to the same geometry in the pool only.
+    fn same_lun(&self, path: &Path, designators: &[scsi::Designator]) -> Result<()> {
+        let mut ids: Vec<String> = designators
+            .iter()
+            .filter(|d| d.association == 0)
+            .map(|d| format!("{}:{}", super::report::designator_kind(d.kind), d.value))
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort();
+        let id = ids.join(" ");
+        let here = format!("{}/{}/{}", path.portal, path.target, path.lun);
+        let mut first = self
+            .first_lun
+            .lock()
+            .map_err(|_| "LUN check lock poisoned")?;
+        match first.as_ref() {
+            None => {
+                *first = Some((id, here));
+                Ok(())
+            }
+            Some((seen, _)) if *seen == id => Ok(()),
+            Some((seen, there)) => Err(format!(
+                "{here} reaches a different LUN from {there} (VPD 0x83 {id}, not {seen}); \
+                 spit opens one LUN per run, so every path must reach the same LUN"
+            )),
         }
     }
 }
@@ -35,7 +71,9 @@ impl Fabric for IscsiFabric {
     fn open(&self, path: &Path) -> Result<(Session, Geometry)> {
         let chap = self.chap.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
         let mut session = login_with_fallback(path, &self.initiator, chap, "CRC32C,None")?;
-        session.access_tier = access_tier(&mut session)?;
+        let designators = scsi::designators(&mut session)?;
+        self.same_lun(path, &designators)?;
+        session.access_tier = access_tier(&mut session, &designators)?;
         let (last, block_len) = scsi::capacity(&mut session)?;
         Ok((
             session,
@@ -53,8 +91,7 @@ impl Fabric for IscsiFabric {
 /// active/optimized, non-optimized when it is active/non-optimized or LBA-dependent, and standby otherwise
 /// (standby, unavailable, transitioning, offline). A target that does not report ALUA, or a portal in no
 /// group, counts as optimized.
-fn access_tier(session: &mut Session) -> Result<Option<u8>> {
-    let designators = scsi::designators(session)?;
+fn access_tier(session: &mut Session, designators: &[scsi::Designator]) -> Result<Option<u8>> {
     let Ok(groups) = scsi::port_groups(session) else {
         return Ok(None);
     };
@@ -116,5 +153,57 @@ impl Transport for Session {
 
     fn unavailable(&self, done: &Done) -> String {
         format!("ASC {:02x}/{:02x}", done.sense[12], done.sense[13])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lun(value: &str) -> Vec<scsi::Designator> {
+        vec![
+            scsi::Designator {
+                kind: 3,
+                association: 0,
+                value: value.into(),
+            },
+            // The target device and port designators differ between names and portals of one LUN.
+            scsi::Designator {
+                kind: 8,
+                association: 2,
+                value: format!("other-{value}"),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_path_must_reach_the_lun_the_first_path_reached() {
+        let fabric = IscsiFabric::new("iqn.i", None);
+        let path = |portal: &str, target: &str, lun: u16| Path {
+            portal: portal.into(),
+            target: target.into(),
+            lun,
+        };
+        assert!(
+            fabric
+                .same_lun(&path("h1", "iqn.a", 0), &lun("6001"))
+                .is_ok()
+        );
+        // Another portal and another target name, same LUN: accepted.
+        assert!(
+            fabric
+                .same_lun(&path("h2", "iqn.b", 0), &lun("6001"))
+                .is_ok()
+        );
+        // A LUN that reports no logical unit designator is left to the geometry check.
+        assert!(fabric.same_lun(&path("h3", "iqn.a", 0), &[]).is_ok());
+        let e = fabric
+            .same_lun(&path("h1", "iqn.a", 1), &lun("6002"))
+            .unwrap_err();
+        assert!(
+            e.contains("h1/iqn.a/1 reaches a different LUN from h1/iqn.a/0"),
+            "{e}"
+        );
+        assert!(e.contains("NAA:6002") && e.contains("NAA:6001"), "{e}");
     }
 }

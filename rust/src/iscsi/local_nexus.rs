@@ -10,6 +10,7 @@ use crate::Result;
 use std::fs;
 
 /// The initiator names a local run uses for its two initiator ports.
+#[cfg(target_os = "linux")]
 pub const FIRST: &str = "local initiator port 1";
 pub const SECOND: &str = "local initiator port 2";
 
@@ -84,6 +85,7 @@ pub fn device_for(device: &str, initiator: &str, second_port: bool) -> Result<St
 }
 
 /// Every path of the device, as "/dev/sdX (hostN to port ADDRESS)", or the device itself.
+#[cfg(target_os = "linux")]
 pub fn all_paths(device: &str) -> Result<Vec<String>> {
     let all = paths(device)?;
     if all.is_empty() {
@@ -96,6 +98,7 @@ pub fn all_paths(device: &str) -> Result<Vec<String>> {
 }
 
 /// Every path device of the device, or none when it is not multipath.
+#[cfg(target_os = "linux")]
 pub fn path_devices(device: &str) -> Result<Vec<String>> {
     Ok(paths(device)?.into_iter().map(|p| p.device).collect())
 }

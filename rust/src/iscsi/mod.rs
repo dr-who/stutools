@@ -53,6 +53,7 @@ mod identity_cases;
 pub mod initiator;
 mod inquiry_cases;
 mod inquiry_framing;
+#[cfg(target_os = "linux")]
 pub mod local_disk;
 mod local_lun;
 mod local_nexus;
