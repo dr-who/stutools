@@ -1168,6 +1168,10 @@ fn report(c: &Config, total: Stats, mut error: Option<String>) -> Result<Summary
     if let Some(expected) = c.expected
         && expected != (total.completed_reads, total.completed_writes)
     {
+        // The count is the run's error now; the one it replaces is said, not lost.
+        if let Some(e) = error.take() {
+            eprintln!("*error* {e}");
+        }
         error = Some(format!(
             "operation count mismatch: expected {expected:?}, got {:?}",
             (total.completed_reads, total.completed_writes)
