@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix='stutools-package-') as temp:
   subprocess.run(['pkgbuild','--root',str(payload),'--identifier','org.stutools.spit','--version',version,'--install-location','/','--ownership','recommended',str(package)],check=True)
  elif kind in ['tar','zip']:
   system={'Darwin':'macos','Windows':'windows'}.get(platform.system(),platform.system().lower())
-  arch={'AMD64':'x86_64','aarch64':'arm64'}.get(platform.machine(),platform.machine())
+  arch={'AMD64':'x86_64','aarch64':'arm64','ARM64':'arm64'}.get(platform.machine(),platform.machine())
   if options.target:system,arch=options.target.split('-',1)
   name=f'spit-{version}-{system}-{arch}'
   if kind=='zip':

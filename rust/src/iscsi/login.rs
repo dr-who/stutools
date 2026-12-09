@@ -766,10 +766,11 @@ mod tests {
 
     #[test]
     fn a_closed_port_on_loopback_is_port_not_open() {
-        // Nothing listens on port 1 of loopback, so the host answers with a reset.
+        // Nothing listens on port 1 of loopback, so the host answers with a reset. The OS words it its own
+        // way ("Connection refused", Windows' "actively refused it"); spit's explanation is the same on each.
         let e = connect_stream("127.0.0.1:1").expect_err("connect must fail");
-        assert!(e.to_string().contains("Connection refused"), "{e}");
-        assert!(e.to_string().contains("127.0.0.1:1"), "{e}");
+        assert!(e.contains(ConnectFailure::PortNotOpen.hint()), "{e}");
+        assert!(e.contains("127.0.0.1:1"), "{e}");
     }
 
     #[test]

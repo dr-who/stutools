@@ -8,8 +8,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// The longest a run may go without a beat (seconds).
-pub const LIMIT: Duration = Duration::from_secs(15);
+/// The longest a run may go without a beat: longer than any one wait spit makes (a command's 30 s, a login
+/// answer's 15 s), so a command that gets no answer fails its own case, and only a run that is truly stuck
+/// stops here.
+pub const LIMIT: Duration = Duration::from_secs(45);
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Whether each command prints a dot (`--verbose`).
@@ -71,7 +73,7 @@ mod tests {
     fn stalled_only_after_the_limit_with_a_beat() {
         let now = Instant::now();
         assert!(!stalled(None, LIMIT, now + Duration::from_secs(60)));
-        assert!(!stalled(Some(now), LIMIT, now + Duration::from_secs(14)));
-        assert!(stalled(Some(now), LIMIT, now + Duration::from_secs(16)));
+        assert!(!stalled(Some(now), LIMIT, now + Duration::from_secs(44)));
+        assert!(stalled(Some(now), LIMIT, now + Duration::from_secs(46)));
     }
 }

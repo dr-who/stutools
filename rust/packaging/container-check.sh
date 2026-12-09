@@ -41,7 +41,9 @@ if command -v dpkg >/dev/null; then
     # the package's man page and licence files as well as its executable.
     dpkg --path-include='/usr/share/doc/stutools/*' --path-include='/usr/share/man/man1/spit.1*' -i dist/*.deb
 else
-    rpm -Uvh dist/*.rpm
+    # The package is built here and unsigned; RPM 6 (current Fedora) refuses unsigned packages by default.
+    # Digests are still checked.
+    rpm -Uvh --nosignature dist/*.rpm
 fi
 /usr/bin/spit --help
 /usr/bin/spit -f /work/scratch.img -G 1MiB -c ws1k4q8j4x1 -v -K 0,256

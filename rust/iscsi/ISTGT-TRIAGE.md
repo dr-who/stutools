@@ -45,7 +45,8 @@ results, and a restart read a fresh reservation area, so the PR results are istg
 ## Zero-length commands (checked 2026-11-13 against the kernel initiator)
 
 - **Zero-length WRITE(10), WRITE(16) and COMPARE AND WRITE: no answer.** The Linux initiator (sg_raw) sends them
-  and gets no response within 15 s, so this is istgt's behaviour, not spit's. spit reports it as a stall.
+  and gets no response within 15 s, so this is istgt's behaviour, not spit's. spit fails the case when the
+  command's 30 s limit passes, and goes on to the next.
 - **Zero-length READ(10) and READ CAPACITY(16) with allocation length 0: GOOD** from the kernel initiator. spit
   used to clear the R bit for a zero-length READ, and istgt then did not answer; spit now sets R by direction
   (rust/src/iscsi/session.rs), and these cases pass on istgt.

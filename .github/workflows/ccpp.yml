@@ -10,33 +10,54 @@ jobs:
   c-linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo ./c/install-deps.sh --build-only
       - run: make -C c test JOBS=4
   rust-native:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, macos-15-intel, windows-latest]
+        # Each OS on x86_64 and arm64: Linux, macOS (Apple silicon and Intel) and Windows.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libaio-dev
+      # The arm64 runner images need not carry rustup.
+      - if: runner.os != 'Windows'
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$arch-pc-windows-msvc/rustup-init.exe" -OutFile rustup-init.exe
+            .\rustup-init.exe -y --profile minimal --default-toolchain none
+            Add-Content $env:GITHUB_PATH "$env:USERPROFILE\.cargo\bin"
+          }
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: cargo +stable fmt --manifest-path rust/Cargo.toml --check
       - run: cargo +stable clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +stable test --manifest-path rust/Cargo.toml --release --locked
       - run: cargo +stable build --manifest-path rust/Cargo.toml --release --locked
+      - if: runner.os == 'Linux'
+        run: python3 rust/packaging/build.py tar
       - if: runner.os == 'macOS'
         run: |
           python3 rust/packaging/build.py tar
           python3 rust/packaging/build.py pkg
+      # The target is named, as Python may run emulated on an arm64 runner and report x86_64.
       - if: runner.os == 'Windows'
-        run: python rust/packaging/build.py zip
-      - uses: actions/upload-artifact@v4
+        run: python rust/packaging/build.py zip --target windows-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }}
+      - uses: actions/upload-artifact@v7
         with:
           name: spit-${{ runner.os }}-${{ runner.arch }}
+          if-no-files-found: error
           path: |
             rust/target/release/spit
             rust/target/release/spit.exe
@@ -62,7 +83,7 @@ jobs:
           - distro: rhel9-ubi
             image: registry.access.redhat.com/ubi9/ubi:latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo fetch --locked --manifest-path rust/Cargo.toml
       - run: python3 rust/packaging/source.py
       - name: Build, test and install the package
@@ -79,7 +100,7 @@ jobs:
             -v "$PWD/rust/packaging:/scripts:ro" \
             -v "$PWD/rust/dist/packages:/artifacts" \
             "$IMAGE" sh /scripts/container-check.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: stutools-${{ matrix.distro }}
           path: rust/dist/packages/
@@ -92,20 +113,20 @@ jobs:
       matrix:
         os: [freebsd-15.1]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Prepare locked, offline Rust sources
         run: |
           cargo fetch --locked --manifest-path rust/Cargo.toml
           python3 rust/packaging/source.py
       - name: Build and test in FreeBSD
         if: matrix.os == 'freebsd-15.1'
-        uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: '15.1'
           mem: 6144
           prepare: pkg install -y rust cmake ninja
           run: sh .github/scripts/bsd-build.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: spit-${{ matrix.os }}
           path: rust/dist/spit-*.tar.gz
