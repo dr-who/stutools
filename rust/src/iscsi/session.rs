@@ -23,13 +23,18 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(30);
 /// COMMAND_LIMIT, keeps one broken path from holding every path's I/O (the pool reads a PDU whole).
 const MID_PDU_LIMIT: Duration = Duration::from_secs(3);
 
-/// A read in the middle of a PDU that failed, in words.
-fn stalled(what: &str, e: &std::io::Error) -> String {
+/// A read in the middle of a PDU that failed, in words. `waited` is the read timeout in force: MID_PDU_LIMIT,
+/// or less when the command had less time left.
+fn stalled(what: &str, e: &std::io::Error, waited: Duration) -> String {
     use std::io::ErrorKind as K;
     match e.kind() {
         K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted => {
             format!("{TARGET_CLOSED} ({what}: {e})")
         }
+        K::WouldBlock | K::TimedOut if waited < MID_PDU_LIMIT => format!(
+            "the command's time ran out in the middle of a PDU ({what}: nothing more for {:.2} s)",
+            waited.as_secs_f64()
+        ),
         K::WouldBlock | K::TimedOut => format!(
             "the target stopped sending in the middle of a PDU: nothing for {} s ({what}; a lost \
              link, or an MTU mismatch that passes small packets and drops large ones)",
@@ -205,7 +210,8 @@ impl Session {
         // Reads wait at most MID_PDU_LIMIT: before the first byte of a PDU that only waits again, while the
         // command has time; once a PDU has begun, a target silent that long has stopped sending it.
         let started = Instant::now();
-        let _ = self.stream.set_read_timeout(Some(wait.min(MID_PDU_LIMIT)));
+        let mut in_force = wait.min(MID_PDU_LIMIT);
+        let _ = self.stream.set_read_timeout(Some(in_force));
         let mut bhs = [0u8; BHS_LEN];
         let mut got = 0;
         while got < BHS_LEN {
@@ -223,16 +229,17 @@ impl Session {
                     if left.is_zero() {
                         return Err(no_answer(limit));
                     }
-                    let _ = self.stream.set_read_timeout(Some(left.min(MID_PDU_LIMIT)));
+                    in_force = left.min(MID_PDU_LIMIT);
+                    let _ = self.stream.set_read_timeout(Some(in_force));
                 }
-                Err(e) => return Err(stalled("reading PDU header", &e)),
+                Err(e) => return Err(stalled("reading PDU header", &e, in_force)),
             }
         }
         if self.negotiated.header_digest {
             let mut digest = [0u8; 4];
             self.stream
                 .read_exact(&mut digest)
-                .map_err(|e| stalled("reading header digest", &e))?;
+                .map_err(|e| stalled("reading header digest", &e, in_force))?;
             if u32::from_le_bytes(digest) != crc32c(&bhs) {
                 return Err(
                     "a header digest (CRC32C) mismatch: the PDU was damaged between the target and spit"
@@ -252,12 +259,12 @@ impl Session {
         if padded > 0 {
             self.stream
                 .read_exact(&mut self.rx)
-                .map_err(|e| stalled("reading PDU data", &e))?;
+                .map_err(|e| stalled("reading PDU data", &e, in_force))?;
             if self.negotiated.data_digest {
                 let mut digest = [0u8; 4];
                 self.stream
                     .read_exact(&mut digest)
-                    .map_err(|e| stalled("reading data digest", &e))?;
+                    .map_err(|e| stalled("reading data digest", &e, in_force))?;
                 if u32::from_le_bytes(digest) != crc32c(&self.rx) {
                     return Err("a data digest (CRC32C) mismatch: the data was damaged between the target and \
                                 spit"

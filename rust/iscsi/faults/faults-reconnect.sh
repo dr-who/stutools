@@ -20,9 +20,14 @@ section "it dies at 6 s and comes back with a 32 MB LUN"
 second istgt-second-shared.conf
 run $P -c rs0k4 -t 14; sleep 6; second_down; second istgt-second-small.conf; finish
 
-section "it dies at 6 s and comes back without the target"
+section "it dies at 6 s and comes back without the target, for good: a restart's grace of 30 s, then the banner"
 second istgt-second-shared.conf
-run $P -c rs0k4 -t 14; sleep 6; second_down; second istgt-second-notarget.conf; finish
+run $P -c rs0k4 -t 50; sleep 6; second_down; second istgt-second-notarget.conf; finish
+
+section "it dies at 6 s, comes back without the target at 7 s, and with it at 12 s: a target restarting"
+second istgt-second-shared.conf
+run $P -c rs0k4 -t 16; sleep 6; second_down; second istgt-second-notarget.conf; sleep 5
+second istgt-second-shared.conf; finish
 
 section "four workers; the second path comes back as another LU at 8 s"
 second istgt-second-shared.conf

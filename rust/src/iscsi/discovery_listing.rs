@@ -49,6 +49,8 @@ pub fn discover(config: &Config) -> Result<()> {
     let mut rows = vec![DISCOVERY_COLUMNS.map(String::from).to_vec()];
     let mut seen: Vec<Seen> = Vec::new();
     let mut differ: Vec<String> = Vec::new();
+    // LUNs whose paths report one ID and a serial each.
+    let mut serials_differ: Vec<String> = Vec::new();
     // What each multipath model in the table means, once each.
     let mut explained: Vec<String> = Vec::new();
     let mut first = None;
@@ -122,11 +124,42 @@ pub fn discover(config: &Config) -> Result<()> {
             first.get_or_insert_with(|| (target.clone(), reached.join(","), lun.lun));
             tally.luns += 1;
             let mut note = refused_note.clone().unwrap_or_default();
+            let own: Vec<(u8, String)> = c
+                .designators
+                .iter()
+                .filter(|d| d.association == 0)
+                .map(|d| (d.kind, d.value.to_lowercase()))
+                .collect();
+            // Paths alike but for the serial, with an ID that tells the LUN from every other: one LUN with a
+            // serial per controller, as SPC allows, and as a host's multipath (and a spit run) takes it.
+            let strong = super::lun_ids::strong(target, lun.lun, &own);
+            let serial_only = |other: &Collected| {
+                let (a, b) = (identity(other), identity(c));
+                strong && a.0 == b.0 && a.2 == b.2 && a.3 == b.3 && a.1 != b.1
+            };
             let mismatched: Vec<String> = good
                 .iter()
-                .filter(|(_, other)| identity(other) != identity(c))
+                .filter(|(_, other)| identity(other) != identity(c) && !serial_only(other))
                 .map(|(a, other)| format!("{a} {} {}", lun_id(other), other.serial))
                 .collect();
+            let per_path: Vec<String> = good
+                .iter()
+                .filter(|(_, other)| serial_only(other))
+                .map(|(a, other)| format!("{a} '{}'", other.serial))
+                .collect();
+            if !per_path.is_empty() {
+                if !note.is_empty() {
+                    note.push_str("; ");
+                }
+                note.push_str("SERIALS DIFFER");
+                serials_differ.push(format!(
+                    "{target} LUN {}: {first_address} '{}', {} ({})",
+                    lun.lun,
+                    c.serial,
+                    per_path.join(", "),
+                    lun_id(c)
+                ));
+            }
             if !mismatched.is_empty() {
                 note = "PATHS DIFFER".into();
                 differ.push(format!(
@@ -151,12 +184,7 @@ pub fn discover(config: &Config) -> Result<()> {
                 target: target.clone(),
                 lun: lun.lun,
                 id: lun_id(c),
-                ids: c
-                    .designators
-                    .iter()
-                    .filter(|d| d.association == 0)
-                    .map(|d| (d.kind, d.value.to_lowercase()))
-                    .collect(),
+                ids: own,
                 serial: c.serial.clone(),
                 bytes: (u128::from(c.last_lba) + 1) * u128::from(c.block_len),
                 block: c.block_len,
@@ -244,6 +272,14 @@ pub fn discover(config: &Config) -> Result<()> {
     }
     for w in &found.warnings {
         eprintln!("*warning* {w}");
+    }
+    if !serials_differ.is_empty() {
+        eprintln!(
+            "*warning* SERIALS DIFFER: paths of one LUN ID report different serials: {}. A host's \
+             multipath goes by the ID and takes each for one LUN with a serial per controller, as SPC \
+             allows; so does a spit run",
+            serials_differ.join("; ")
+        );
     }
     if let Some((target, portals, lun)) = first {
         let lun = if lun == 0 {

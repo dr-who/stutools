@@ -12,8 +12,8 @@ pub mod wait;
 pub use any::{MultiPool, PathSpec, open_paths};
 pub use lanes::Policy;
 pub use pool::{
-    DIFFERENT_LUN, Done, Fabric, Geometry, Io, LUN_GONE, Pool, SENSE_CAPACITY, Transport, alarm,
-    alarm_headline, alarmed,
+    DIFFERENT_LUN, Done, Fabric, Flushed, Geometry, Io, LUN_GONE, Pool, SENSE_CAPACITY, Transport,
+    alarm, alarm_headline, alarmed,
 };
 pub use stats::{print_totals, set_dump};
 

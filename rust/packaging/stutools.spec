@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.6
+Version:        3.0.7
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,14 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.7-1
+- A failed serial read is the path's failure, not a changed LUN.
+- A missing target or LUN at a login again: 30 s grace, then the banner.
+- Paths held to the LUN ID; a serial per controller is said, not refused.
+- SYNCHRONIZE CACHE through a usable path; data loss only when it says so.
+- One bad path no longer refuses the run at the start; paths open at once.
+- Workers check the LUN size; -v blames the LUN only for most of what it read.
+
 * Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.6-1
 - The listing warns of IDs made from the target name (HASHED ID).
 - Counters, zeros and short values: ID or SERIAL NOT RANDOM.

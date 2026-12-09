@@ -166,7 +166,7 @@ impl Transport for AnySession {
         }
     }
 
-    fn flush(&mut self) -> Result<bool> {
+    fn flush(&mut self) -> Result<super::pool::Flushed> {
         match self {
             AnySession::Iscsi(s) => Transport::flush(s),
             AnySession::Nvmeof(s) => Transport::flush(s),

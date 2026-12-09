@@ -1,3 +1,14 @@
+stutools (3.0.7-1) unstable; urgency=medium
+
+  * A failed serial read is the path's failure, not a changed LUN.
+  * A missing target or LUN at a login again: 30 s grace, then the banner.
+  * Paths held to the LUN ID; a serial per controller is said, not refused.
+  * SYNCHRONIZE CACHE through a usable path; data loss only when it says so.
+  * One bad path no longer refuses the run at the start; paths open at once.
+  * Workers check the LUN size; -v blames the LUN only for most of what it read.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 18:00:00 +1300
+
 stutools (3.0.6-1) unstable; urgency=medium
 
   * The listing warns of IDs made from the target name (HASHED ID).

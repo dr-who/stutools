@@ -20,7 +20,8 @@ What spit does:
 | fault | spit |
 |---|---|
 | a path drops (closed, logged out, stalled, damaged data, MTU) | `*warning* … dropped: <why>`; its commands go to the other paths; it logs in again every 3 s; `*note* … logged in again after N s: the same LUN (ID, serial), the same size` |
-| a path comes back to another LUN, smaller, or without the target | the `THE LUN CHANGED` / `CHANGED SIZE` / `DISAPPEARED UNDER SPIT` banner, at once; every worker stops |
+| a path comes back to another LUN, or smaller | the `THE LUN CHANGED` / `CHANGED SIZE UNDER SPIT` banner, at once; every worker stops |
+| a path comes back without the target or LUN | `*warning*` at each new failure; back within 30 s, `*note* … logged in again`; still missing at 30 s, the `DISAPPEARED UNDER SPIT` banner |
 | no path for 120 s | `*warning*` at once, the `DISAPPEARED` banner at 120 s |
 | a failed read or write | `*error* READ(10) of N blocks at LBA L: <status in words>`; the check after the run says whether the LUN is still the same |
 | IDs made from the name, counted serials, one file under two names, two servers under one name | the listing's NOTE: `HASHED ID`, `SERIAL NOT RANDOM`, `SAME DATA`, `DATA DIFFERS`, `DUPLICATE SERIAL`, each with a `*warning*` |

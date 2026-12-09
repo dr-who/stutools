@@ -149,13 +149,18 @@ non-optimized, never standby) by `--policy`: `rr` round robin (the default),
 `rrr` reverse round robin, `random` (seeded by `-R`), or `fastest` (the lowest
 recent average latency). A path whose connection drops leaves the rotation,
 its requests are sent again on another path, and it reconnects after 3 s; a
-path down at the start is skipped and tried the same way. Each drop and each
-login again is said as it happens, with why (the target closed the connection
-or logged spit out, a command had no answer, a digest failed). Every login again
+path down at the start is skipped and tried the same way; paths are opened at
+once, so dead ones cost one timeout between them. Each drop and each login
+again is said as it happens, with why (the target closed the connection or
+logged spit out, a command had no answer, a digest failed). Every login again
 checks the LUN's ID, serial and size, and one path is checked on the side every
-30 s: a LUN that changed, shrank or disappeared stops every worker at once with
-a `THE LUN CHANGED UNDER SPIT` banner. After a run that wrote, spit sends
-SYNCHRONIZE CACHE; a target that cannot store what it accepted fails the run.
+30 s: a LUN that changed or shrank stops every worker at once with a
+`THE LUN CHANGED UNDER SPIT` banner. A target or LUN missing at a login again
+may be a target restarting: still missing after 30 s, it is
+`THE LUN DISAPPEARED UNDER SPIT`. Paths are held to the LUN's ID; a serial per
+controller is said, not refused, when the ID is random. After a run that wrote,
+spit sends SYNCHRONIZE CACHE through a usable path; a target that answers it
+cannot store what it accepted fails the run.
 
 spit waits 15 s for a TCP connect and for each login answer (open-iscsi's
 `login_timeout`). A command gets 3 s when another path can take it over, else

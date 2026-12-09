@@ -319,6 +319,20 @@ fn counters(seen: &[Seen], value: fn(&Seen) -> &str) -> (Hits, Vec<bool>) {
     (out, paired)
 }
 
+/// Whether `ids` (VPD 0x83, association 0: type and lower-case hex) hold an NAA or EUI-64 ID that tells the
+/// LUN from every other: 32 bits or more chosen by its maker, not made from the target name and LUN number,
+/// and not mostly zeros. Paths with one
+/// such ID and different serials are one LUN with a serial per controller, as SPC allows the serial to be.
+pub(super) fn strong(target: &str, lun: u16, ids: &[(u8, String)]) -> bool {
+    let made = name_hashes(target, lun);
+    ids.iter().any(|(kind, value)| {
+        matches!(kind, 2 | 3)
+            && chosen(*kind, value).len() >= 8
+            && !made.iter().any(|(h, _)| value.contains(h.as_str()))
+            && zero_run(chosen(*kind, value)) < 6
+    })
+}
+
 /// What a target could make an ID or serial from: CRC32C and CRC32 of the target name, alone and with the
 /// LUN number, also NUL-padded to a multiple of 4 bytes (istgt's NAA is the CRC32C of "NAME,LUN" padded so),
 /// each in lower-case hex and byte-swapped. Each with what it is, in words.

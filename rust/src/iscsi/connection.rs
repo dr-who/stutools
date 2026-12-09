@@ -7,7 +7,7 @@ use super::scsi;
 use super::session::Session;
 use crate::Result;
 use crate::paths::lanes;
-use crate::paths::{Done, Fabric, Geometry, Io, Transport};
+use crate::paths::{Done, Fabric, Flushed, Geometry, Io, Transport};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23,6 +23,8 @@ pub struct IscsiFabric {
 /// engine opens the paths twice (to plan, then to run), and a reconnect that logs in the same way says nothing.
 static LUN_SAID: AtomicBool = AtomicBool::new(false);
 static PATHS_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The paths said to report their own serial for the run's LUN ID, once each.
+static SERIALS_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 impl IscsiFabric {
     pub fn new(initiator: &str, chap: Option<Chap<'_>>) -> Self {
@@ -127,6 +129,24 @@ impl IscsiFabric {
                 Ok(())
             }
             Some((seen, _)) if *seen == id => Ok(()),
+            Some((seen, there)) if *there != here && serial_per_path(path, designators, seen) => {
+                let mut said = SERIALS_SAID.lock().unwrap_or_else(|e| e.into_inner());
+                if !said.contains(&here) {
+                    let old = seen
+                        .split(' ')
+                        .find_map(|p| p.strip_prefix("serial:"))
+                        .unwrap_or("none");
+                    let new = if serial.is_empty() { "none" } else { serial };
+                    eprintln!(
+                        "*warning* {here} reports serial {new} and {there} serial {old} for one LUN ID \
+                         ({}): spit takes them for one LUN with a serial per controller, as SPC allows \
+                         and a host's multipath does, going by the ID",
+                        lun_ids(designators).join(" ")
+                    );
+                    said.push(here.clone());
+                }
+                Ok(())
+            }
             Some((seen, there)) if *there == here => Err(format!(
                 "{here} {} from the one the run opened there: {}",
                 crate::paths::DIFFERENT_LUN,
@@ -169,22 +189,25 @@ impl Fabric for IscsiFabric {
     fn open(&self, path: &Path) -> Result<(Session, Geometry)> {
         let chap = self.chap.as_ref().map(ChapSecrets::chap);
         let mut session = login_with_fallback(path, &self.initiator, chap, "CRC32C,None")?;
-        let inquiry = scsi::inquiry(&mut session)?;
-        if inquiry.qualifier == scsi::NOT_CONNECTED {
+        let inquiry = scsi::inquiry(&mut session).map_err(|e| missing(e, &mut session, path))?;
+        // No LUN behind the number: qualifier 3, or 0 with no device type (1Fh), as some targets say it.
+        if inquiry.qualifier == scsi::NOT_CONNECTED || inquiry.peripheral == 0x1f {
             return Err(no_such_lun(&mut session, path));
         }
-        let designators = scsi::designators(&mut session)?;
-        let serial = scsi::serial(&mut session).unwrap_or_default();
+        let designators =
+            scsi::designators(&mut session).map_err(|e| missing(e, &mut session, path))?;
+        let serial = match scsi::serial(&mut session) {
+            Ok(serial) => serial,
+            // No serial page (VPD 0x80) at all: the LUN is held to its IDs alone.
+            Err(e) if e.contains("ILLEGAL REQUEST") => String::new(),
+            // Any other failure is the path's, for now: read as no serial, it would look like a new LUN.
+            Err(e) => return Err(missing(e, &mut session, path)),
+        };
         self.same_lun(path, &designators, &serial)?;
         let (tier, alua) = access_tier(&mut session, &designators)?;
         session.access_tier = tier;
-        let (last, block_len) = scsi::capacity(&mut session).map_err(|e| {
-            if e.contains("ASC 25/00") {
-                no_such_lun(&mut session, path)
-            } else {
-                e
-            }
-        })?;
+        let (last, block_len) =
+            scsi::capacity(&mut session).map_err(|e| missing(e, &mut session, path))?;
         let facts = LunFacts {
             designators,
             last_lba: last,
@@ -201,6 +224,15 @@ impl Fabric for IscsiFabric {
                     .unwrap_or(u64::MAX),
             },
         ))
+    }
+}
+
+/// A command's error, or why the LUN cannot be opened when it says LOGICAL UNIT NOT SUPPORTED (ASC 25/00).
+fn missing(e: String, session: &mut Session, path: &Path) -> String {
+    if e.contains("ASC 25/00") {
+        no_such_lun(session, path)
+    } else {
+        e
     }
 }
 
@@ -239,7 +271,22 @@ struct LunFacts {
     alua: String,
 }
 
-/// The LUN's own identifiers in VPD 0x83 (association 0), as `naa:...`, sorted.
+/// Whether a path reaching `seen` (the run's LUN, "NAA:… serial:…") differs from it in the serial alone,
+/// with an ID that tells the LUN from every other (`lun_ids::strong`): one LUN, a serial per controller.
+fn serial_per_path(path: &Path, designators: &[scsi::Designator], seen: &str) -> bool {
+    let ids = lun_ids(designators);
+    let seen_ids: Vec<&str> = seen
+        .split(' ')
+        .filter(|p| !p.starts_with("serial:"))
+        .collect();
+    let own: Vec<(u8, String)> = designators
+        .iter()
+        .filter(|d| d.association == 0)
+        .map(|d| (d.kind, d.value.to_lowercase()))
+        .collect();
+    !ids.is_empty() && ids == seen_ids && super::lun_ids::strong(&path.target, path.lun, &own)
+}
+
 /// What differs between two LUN identities ("NAA:… T10:… serial:…"), in words: "serial 10000002, not
 /// 10000001; T10 'FreeBSD iSCSI DISK 10000002', not 'FreeBSD iSCSI DISK 10000001' (the same NAA)".
 fn identity_change(found: &str, expected: &str) -> String {
@@ -256,19 +303,41 @@ fn identity_change(found: &str, expected: &str) -> String {
             kinds.push(k);
         }
     }
-    let value = |ids: &[(String, String)], kind: &str| {
-        ids.iter()
-            .find(|(k, _)| k == kind)
+    // Every value of a kind: a LUN can report two NAA IDs, and only one change.
+    let values = |ids: &[(String, String)], kind: &str| {
+        let mut v: Vec<String> = ids
+            .iter()
+            .filter(|(k, _)| k == kind)
             .map(|(_, v)| shown(kind, v))
+            .collect();
+        v.sort();
+        v
     };
     let (mut changed, mut same) = (Vec::new(), Vec::new());
     for kind in kinds {
-        match (value(&now, kind), value(&was, kind)) {
-            (Some(a), Some(b)) if a == b => same.push(kind),
-            (Some(a), Some(b)) => changed.push(format!("{kind} {a}, not {b}")),
-            (Some(a), None) => changed.push(format!("{kind} {a}, where it had none")),
-            (None, Some(b)) => changed.push(format!("no {kind}, where it had {b}")),
-            (None, None) => {}
+        let (a, b) = (values(&now, kind), values(&was, kind));
+        let added = a
+            .iter()
+            .filter(|x| !b.contains(x))
+            .cloned()
+            .collect::<Vec<_>>();
+        let gone = b
+            .iter()
+            .filter(|x| !a.contains(x))
+            .cloned()
+            .collect::<Vec<_>>();
+        let (added, gone) = (added.join(", "), gone.join(", "));
+        match (added.is_empty(), gone.is_empty()) {
+            (true, true) => same.push(kind),
+            (false, false) => changed.push(format!("{kind} {added}, not {gone}")),
+            (false, true) if b.is_empty() => {
+                changed.push(format!("{kind} {added}, where it had none"))
+            }
+            (false, true) => changed.push(format!("{kind} {added} as well")),
+            (true, false) if a.is_empty() => {
+                changed.push(format!("no {kind}, where it had {gone}"))
+            }
+            (true, false) => changed.push(format!("no {kind} {gone} now")),
         }
     }
     let mut said = changed.join("; ");
@@ -404,15 +473,19 @@ impl Transport for Session {
         done.status == super::ops::CHECK_CONDITION && key == scsi::UNIT_ATTENTION
     }
 
-    fn flush(&mut self) -> Result<bool> {
+    fn flush(&mut self) -> Result<Flushed> {
         let out = self.command(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, None)?;
         let (key, asc, _) = super::cases::sense(&out.sense);
-        // ILLEGAL REQUEST, INVALID COMMAND OPERATION CODE: no SYNCHRONIZE CACHE here.
-        if out.status == super::ops::CHECK_CONDITION && key == 0x5 && asc == 0x20 {
-            return Ok(false);
-        }
-        scsi::check("SYNCHRONIZE CACHE(10)", &out)?;
-        Ok(true)
+        let check = out.status == super::ops::CHECK_CONDITION;
+        Ok(match scsi::check("SYNCHRONIZE CACHE(10)", &out) {
+            Ok(()) => Flushed::Stored,
+            // ILLEGAL REQUEST, INVALID COMMAND OPERATION CODE: no SYNCHRONIZE CACHE here.
+            Err(_) if check && key == 0x5 && asc == 0x20 => Flushed::Unsupported,
+            // NOT READY (a standby port), UNIT ATTENTION, or a status that is not an answer about the
+            // data (BUSY, RESERVATION CONFLICT, TASK SET FULL): not now, not here.
+            Err(e) if !check || key == 0x2 || key == scsi::UNIT_ATTENTION => Flushed::NotNow(e),
+            Err(e) => Flushed::Failed(e),
+        })
     }
 
     fn gone(&self, done: &Done) -> bool {
@@ -444,6 +517,10 @@ mod tests {
         assert_eq!(
             identity_change("NAA:1", "NAA:2 serial:9"),
             "NAA 1, not 2; no serial, where it had 9"
+        );
+        assert_eq!(
+            identity_change("NAA:a NAA:c serial:9", "NAA:a NAA:b serial:9"),
+            "NAA c, not b (the same serial)"
         );
     }
 
@@ -500,6 +577,38 @@ mod tests {
             e.contains(crate::paths::DIFFERENT_LUN)
                 && e.contains("serial S9, not S1 (the same NAA)"),
             "{e}"
+        );
+        // A random NAA, and a serial per controller: one LUN, said, through another path.
+        let random = "6001405a3c1f9e2b7d4c8e6f1a2b3c4d";
+        let fabric = IscsiFabric::new("iqn.i", None);
+        assert!(
+            fabric
+                .same_lun(&path("h1", "iqn.a", 0), &lun(random), "A")
+                .is_ok()
+        );
+        assert!(
+            fabric
+                .same_lun(&path("h2", "iqn.a", 0), &lun(random), "B")
+                .is_ok()
+        );
+        // The same path back with another serial: a change, not a controller.
+        let e = fabric
+            .same_lun(&path("h1", "iqn.a", 0), &lun(random), "C")
+            .unwrap_err();
+        assert!(e.contains("from the one the run opened there"), "{e}");
+        // istgt's NAA, made from the name: the serial is all that tells two servers apart.
+        let fabric = IscsiFabric::new("iqn.i", None);
+        let t = "iqn.2026-10.com.example:lun";
+        assert!(
+            fabric
+                .same_lun(&path("h1", t, 0), &lun("30000000bb49ac1e"), "10000001")
+                .is_ok()
+        );
+        assert!(
+            fabric
+                .same_lun(&path("h2", t, 0), &lun("30000000bb49ac1e"), "10000002")
+                .unwrap_err()
+                .contains("serial 10000002, not 10000001 (the same NAA)")
         );
     }
 }

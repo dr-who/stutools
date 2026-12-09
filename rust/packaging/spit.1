@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 3.0.6" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.7" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -353,12 +353,16 @@ a random path (seeded by \-R), and
 the path with the lowest recent average completion latency, once every path
 has taken a request. A path whose connection drops leaves the rotation, its
 requests are sent again on another path, and it reconnects after 3 seconds; a
-path down at the start is skipped and tried the same way. Each drop and each
-login again is said as it happens, with why. Every login again checks the LUN's
-ID, serial and size, and one path is checked on the side every 30 seconds: a
-LUN that changed, shrank or disappeared stops every worker at once with a
-THE LUN CHANGED UNDER SPIT banner. After a run that wrote, spit sends
-SYNCHRONIZE CACHE; a target that cannot store what it accepted fails the run.
+path down at the start is skipped and tried the same way; paths are opened at
+once. Each drop and each login again is said as it happens, with why. Every
+login again checks the LUN's ID, serial and size, and one path is checked on
+the side every 30 seconds: a LUN that changed or shrank stops every worker at
+once with a THE LUN CHANGED UNDER SPIT banner. A target or LUN missing at a
+login again may be a target restarting: still missing after 30 seconds, it is
+THE LUN DISAPPEARED UNDER SPIT. Paths are held to the LUN's ID; a serial per
+controller is said, not refused, when the ID is random. After a run that
+wrote, spit sends SYNCHRONIZE CACHE through a usable path; a target that
+answers it cannot store what it accepted fails the run.
 iSCSI waits: the TCP connect and each login answer get 15 seconds (open\-iscsi's
 login_timeout default); a command gets 3 seconds when another path can take
 it over, else 30 seconds (the Linux SCSI disk default), after which its path

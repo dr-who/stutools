@@ -1,6 +1,6 @@
 use crate::iscsi::{connection::IscsiFabric, credentials, path as iscsi_path};
 use crate::nvme::{controller::random_hostid, session::NvmeFabric};
-use crate::paths::{PathSpec, Policy, open_paths};
+use crate::paths::{Flushed, PathSpec, Policy, open_paths};
 use crate::{
     Result, allocation,
     cli::{Backend, Config, Workload},
@@ -92,7 +92,8 @@ struct PostVerify {
     written: u64,
     bytes: u64,
     reads: u64,
-    /// Grains whose contents were wrong.
+    /// Grains read back, and those whose contents were wrong.
+    grains: u64,
     incorrect: u64,
     seconds: f64,
     /// Workers whose read-back a further Ctrl-C stopped, or that a failed run kept from starting.
@@ -522,6 +523,28 @@ struct Checked {
 
 /// After the run, logs in to every path again and checks that each still reaches the LUN the plan saw, at its
 /// size: a LUN that changed or disappeared during the run, without a word, is the alarm.
+/// An open's error, as the alarm when it is one (a different, resized or missing LUN): said at once.
+fn raised(e: String) -> String {
+    match crate::paths::alarm_headline(&e) {
+        Some(headline) => crate::paths::alarm(headline, std::slice::from_ref(&e)),
+        None => e,
+    }
+}
+
+/// The alarm for a LUN that `when` found at `found` (bytes, block size), where the run opened `opened`.
+fn resized(when: &str, found: (u64, u32), opened: (u64, u32)) -> String {
+    crate::paths::alarm(
+        crate::paths::pool::RESIZED,
+        &[
+            format!("{when}: {} bytes in blocks of {}", found.0, found.1),
+            format!(
+                "the run opened {} bytes in blocks of {}",
+                opened.0, opened.1
+            ),
+        ],
+    )
+}
+
 fn check_after(plan: &PathPlan, seed: u64, wrote: bool) -> Result<(String, Option<String>)> {
     let chap = plan.chap.as_ref().map(|c| c.chap());
     let mut pool = open_paths(
@@ -531,22 +554,10 @@ fn check_after(plan: &PathPlan, seed: u64, wrote: bool) -> Result<(String, Optio
         plan.policy,
         seed,
     )
-    .map_err(|e| match crate::paths::alarm_headline(&e) {
-        Some(headline) => crate::paths::alarm(headline, std::slice::from_ref(&e)),
-        None => e,
-    })?;
+    .map_err(raised)?;
     let found = (pool.capacity_bytes(), pool.block_len());
     if found != plan.geometry {
-        return Err(crate::paths::alarm(
-            crate::paths::pool::RESIZED,
-            &[
-                format!("after the run: {} bytes in blocks of {}", found.0, found.1),
-                format!(
-                    "the run opened {} bytes in blocks of {}",
-                    plan.geometry.0, plan.geometry.1
-                ),
-            ],
-        ));
+        return Err(resized("after the run", found, plan.geometry));
     }
     let up = pool.open_count();
     let mut said = format!(
@@ -557,21 +568,29 @@ fn check_after(plan: &PathPlan, seed: u64, wrote: bool) -> Result<(String, Optio
     // here, as a host's fsync would find out.
     let lost = match (wrote, pool.flush()) {
         (false, _) => None,
-        (true, Ok((_, true))) => {
+        (true, Ok((_, Flushed::Stored))) => {
             said.push_str("; the target says every write is stored (SYNCHRONIZE CACHE)");
             None
         }
-        (true, Ok((label, false))) => {
+        (true, Ok((label, Flushed::Unsupported))) => {
             said.push_str(&format!(
                 "; {label} does not support SYNCHRONIZE CACHE, so whether the writes are stored is \
                  not known"
             ));
             None
         }
-        (true, Err(e)) => Some(format!(
-            "after the run, SYNCHRONIZE CACHE failed: {e}. The target accepted writes it could not \
-             store: data this run wrote may be lost"
+        (true, Ok((label, Flushed::Failed(e)))) => Some(format!(
+            "after the run, SYNCHRONIZE CACHE failed: {label}: {e}. The target accepted writes it \
+             could not store: data this run wrote may be lost"
         )),
+        // No path could take it now: nothing is known either way, and that is said.
+        (true, Ok((_, Flushed::NotNow(e))) | Err(e)) => {
+            eprintln!(
+                "*warning* after the run, no path could take SYNCHRONIZE CACHE ({e}), so whether the \
+                 writes are stored is not known"
+            );
+            None
+        }
     };
     Ok((said, lost))
 }
@@ -1063,6 +1082,7 @@ fn aggregate(
         a.written += b.written;
         a.bytes += b.bytes;
         a.reads += b.reads;
+        a.grains += b.grains;
         a.incorrect += b.incorrect;
         a.seconds = a.seconds.max(b.seconds);
         a.stopped += b.stopped;
@@ -1195,8 +1215,13 @@ fn report(c: &Config, total: Stats, mut error: Option<String>) -> Result<Summary
             eprintln!("*error* verification mismatch: wrong contents at offset {offset}");
         }
         if total.incorrect > 0 {
-            // Most of what was written gone at once is not a bad block: the data behind the LUN changed.
-            let most = total.incorrect * 2 > total.verified.max(1);
+            // Most of what was checked wrong, and more than a few blocks, is not a bad block: the data
+            // behind the LUN changed. Each check is judged against its own count: the read-back as the run
+            // went (v), and -v's after it.
+            let inline = total.incorrect - total.post.incorrect;
+            let most_of = |wrong: u64, checked: u64| wrong >= 16 && wrong * 2 > checked;
+            let most =
+                most_of(inline, total.verified) || most_of(total.post.incorrect, total.post.grains);
             return Err(format!(
                 "verification mismatch: {} blocks had wrong contents{}",
                 total.incorrect,
@@ -1658,7 +1683,15 @@ impl Run {
                     plan.policy,
                     p.seed,
                 )
-                .map_err(|e| Failure::from(std::io::Error::other(e)))?;
+                .map_err(|e| Failure::from(std::io::Error::other(raised(e))))?;
+                let found = (connection.capacity_bytes(), connection.block_len());
+                if found != plan.geometry {
+                    return Err(Failure::from(std::io::Error::other(resized(
+                        "a worker's login",
+                        found,
+                        plan.geometry,
+                    ))));
+                }
                 Queue::over_connection(connection, p.work.depth, p.max_len, p.timeout)?
             }
             None => Queue::new(
@@ -2125,6 +2158,7 @@ impl Run {
                 }
                 self.stats.post.reads += 1;
                 self.stats.post.bytes += request.len as u64;
+                self.stats.post.grains += request.len as u64 / grain;
             }
         }
         self.stats.post.seconds = started.elapsed().as_secs_f64();
