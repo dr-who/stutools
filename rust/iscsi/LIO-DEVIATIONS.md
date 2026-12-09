@@ -28,7 +28,7 @@ These are findings to confirm with LIO's maintainers, not yet filed.
 - LIO, with the port named by B's initiator name and a different ISID: GOOD for READ and WRITE, and for
   SYNCHRONIZE CACHE, WRITE SAME, WRITE AND VERIFY and COMPARE AND WRITE.
 - Control: the same port under its own initiator name (`spit-initiator-c`, passed as the third name of
-  `--iscsi-initiator`): every case gets RESERVATION CONFLICT as the standard requires. So the conflict
+  `--initiator-iqn`): every case gets RESERVATION CONFLICT as the standard requires. So the conflict
   is applied when the initiator name differs, and LIO does not apply it when only the ISID differs.
 
 ## 4. A second path of the holder (same name, ISID differs in its qualifier) writes while the holder holds

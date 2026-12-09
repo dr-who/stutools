@@ -1,7 +1,6 @@
 //! `--iscsi`: logs in to each target path, reads what identifies the LUN and its ALUA groups, and
 //! prints one column per target with every difference between them and a same-LUN verdict.
 
-use super::credentials::read_secret;
 use super::identity::{Collected, collect};
 use super::path::{Path, parse_path};
 use super::scsi;
@@ -78,12 +77,10 @@ fn rows(results: &[Result<Collected>]) -> Vec<Row> {
     let digest = |on: bool| if on { "CRC32C" } else { "none" }.to_string();
     vec![
         row(
-            "auth",
+            "authentication",
             false,
             ok(&|c| match c.login.chap_algorithm {
-                Some(5) => "CHAP (MD5)".into(),
-                Some(6) => "CHAP (SHA-1)".into(),
-                Some(n) => format!("CHAP ({n})"),
+                Some(n) => format!("CHAP ({})", super::credentials::algorithm_name(n)),
                 None => "none".into(),
             }),
         ),
@@ -189,18 +186,14 @@ pub fn run(config: &Config) -> Result<()> {
     let initiator = config
         .iscsi_initiator
         .as_deref()
-        .ok_or("--iscsi needs --iscsi-initiator IQN")?;
+        .ok_or("--iscsi needs --initiator-iqn IQN")?;
     let paths: Vec<Path> = config
         .iscsi
         .iter()
         .map(|p| parse_path(p))
         .collect::<Result<_>>()?;
-    let secret = match (&config.chap_user, &config.chap_secret_file) {
-        (Some(_), Some(file)) => Some(read_secret(file)?),
-        (None, None) => None,
-        _ => return Err("CHAP needs both --chap-user and --chap-secret-file".into()),
-    };
-    let chap = config.chap_user.as_deref().zip(secret.as_deref());
+    let secret = super::credentials::chap_from_config(config)?;
+    let chap = secret.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
     let results: Vec<Result<Collected>> =
         paths.iter().map(|p| collect(p, initiator, chap)).collect();
 
@@ -232,6 +225,13 @@ pub fn run(config: &Config) -> Result<()> {
         println!("{}", line.trim_end());
     }
 
+    for (p, r) in paths.iter().zip(&results) {
+        if let Ok(c) = r
+            && c.login.chap_algorithm.is_none()
+        {
+            super::credentials::warn_no_authentication(&format!("{} {}", p.portal, p.target));
+        }
+    }
     let mut failed = Vec::new();
     for (p, r) in paths.iter().zip(&results) {
         if let Err(e) = r {

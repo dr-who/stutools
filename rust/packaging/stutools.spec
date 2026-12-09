@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        2.3.0
+Version:        3.0.1
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,17 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Wed Dec 09 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.1-1
+- One LUN through 1 to N portals: --target, --portal, --lun, --nsid, --policy.
+- -v reads back every block written, after the run, and after Ctrl-C.
+- Connecting prints the LUN and each path's authentication; none warns.
+- CHAP secret from SPIT_CHAP_SECRET, --chap-secret-env or --chap-secret-file.
+- Connecting says spit's initiator IQN and the portals; spit -h shows the IQN.
+- Listings end with a count: 0 targets is said.
+- iSCSI timeouts: 15 s login, 30 s command, 120 s with no path.
+- Compliance: ALUA, reservations, COMPARE AND WRITE, offloads, by clause.
+- Linux, macOS and Windows on x86_64 and arm64; FreeBSD.
+
 * Fri Nov 06 2026 Stuart Inglis <stuart.inglis@gmail.com> - 2.3.0-1
 - --scsilevel judges at SCSI levels 3 to 6 (SPC-n with SBC-n), each
   case citing that edition's clause; --compliance-report writes an

@@ -85,7 +85,8 @@ paths to it, and tests the target against RFC 7143, SAM-6, SPC and SBC.
 | `--portal HOST[:PORT]` | Where to connect; port 3260 for iSCSI, 4420 for NVMe/TCP |
 | `--lun N` | The LUN within an iSCSI target (default 0) |
 | `--nsid N` | The NVMe namespace (default: the subsystem's first active one) |
-| `--iscsi-initiator IQN` | spit's own name, the one to admit on the target. Default: `InitiatorName` in `/etc/iscsi/initiatorname.iscsi`, else `iqn.2026-11.spit:HOSTNAME`, the same every run; spit prints the name it uses |
+| `--initiator-iqn IQN` | spit's name, for the target's ACL. Default: `InitiatorName` in `/etc/iscsi/initiatorname.iscsi`, else `iqn.2026-11.spit:HOSTNAME`; `spit -h` shows it |
+| `--chap-user NAME` | CHAP, when the target asks for it. The secret comes from `$SPIT_CHAP_SECRET`, `--chap-secret-env VAR` or `--chap-secret-file FILE` (mode 0600) |
 
 `--target` and `--portal` take comma lists and repeat, and they combine: every
 target name at every portal, so two names and two portals are four paths.
@@ -116,10 +117,12 @@ spit --target $T --portal 10.0.0.1:3261 --lun 1 -c rs0k64 -t 10
 spit --iscsi 10.0.0.1/$T/1 --iscsi 10.0.0.2:3261/$T/1 -c rs0k64 -t 10
 spit --iscsi 10.0.0.1/$T,4 -c rs0k4q32j4 -t 30     # four sessions on one portal
 
-# Logging in: another initiator name, CHAP (the secret file must be mode 0600),
-# and the first 20 commands printed.
-spit --target $T --portal 10.0.0.1 --iscsi-initiator $I:host1
+# CHAP, another initiator name, the first 20 commands.
+export SPIT_CHAP_SECRET='the-secret'
+spit --target $T --portal 10.0.0.1 --chap-user alice
 spit --target $T --portal 10.0.0.1 --chap-user alice --chap-secret-file chap.secret
+spit --iscsi 10.0.0.1 --chap-user alice
+spit --target $T --portal 10.0.0.1 --initiator-iqn $I:host1
 spit --target $T --portal 10.0.0.1 -c rs0k4 -t 1 -d 20
 ```
 
@@ -154,7 +157,7 @@ every target it lists, at every address it lists.
 spit --iscsi 10.0.0.1 --compliance
 spit --target $T --portal 10.0.0.1,10.0.0.2 --compliance --scsilevel 3..6
 spit --target $T --portal 10.0.0.1 --compliance --compliance-report r.adoc
-spit --iscsi 10.0.0.1/$T --compliance --iscsi-initiator $I:a,$I:b,$I:c
+spit --iscsi 10.0.0.1/$T --compliance --initiator-iqn $I:a,$I:b,$I:c
 ```
 
 Three initiator names let the reservation cases act as three cluster nodes.
@@ -169,8 +172,8 @@ another. The holder reads `status`, `release` or `quit` from its input; a holder
 that is killed leaves its reservation behind, as a crashed host would:
 
 ```sh
-spit --target $T --portal 10.0.0.1 --iscsi-initiator $I:a --hold 1
-spit --target $T --portal 10.0.0.2 --iscsi-initiator $I:b --hold-probe
+spit --target $T --portal 10.0.0.1 --initiator-iqn $I:a --hold 1
+spit --target $T --portal 10.0.0.2 --initiator-iqn $I:b --hold-probe
 ```
 
 `spit -h` lists these examples, and `man spit` describes every option.

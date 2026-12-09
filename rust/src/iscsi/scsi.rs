@@ -196,6 +196,41 @@ pub fn block_sizes(s: &mut impl Commands) -> Result<BlockSizes> {
     })
 }
 
+/// The single-level LUNs the target reports (REPORT LUNS, SPC-3 6.21), in its order; LUNs with other
+/// addressing (well known, multi-level) are left out, as spit cannot name them on the command line.
+pub fn report_luns(s: &mut impl Commands) -> Result<Vec<u16>> {
+    const ALLOC: u32 = 16 * 1024;
+    let a = ALLOC.to_be_bytes();
+    let o = command(
+        s,
+        &[0xa0, 0, 0, 0, 0, 0, a[0], a[1], a[2], a[3], 0, 0],
+        ALLOC,
+    )?;
+    check("REPORT LUNS", &o)?;
+    let len = o
+        .data
+        .get(0..4)
+        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let end = (8 + len).min(o.received).min(o.data.len());
+    Ok(o.data
+        .get(8..end)
+        .unwrap_or(&[])
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .filter_map(|l| {
+            if l[2..].iter().any(|&b| b != 0) {
+                return None;
+            }
+            match l[0] >> 6 {
+                0b00 if l[0] == 0 => Some(u16::from(l[1])),
+                0b01 => Some(u16::from_be_bytes([l[0] & 0x3f, l[1]])),
+                _ => None,
+            }
+        })
+        .collect())
+}
+
 pub fn capacity(s: &mut impl Commands) -> Result<(u64, u32)> {
     let o = command(s, &READ_CAPACITY_16_CDB, 32)?;
     check("READ CAPACITY(16)", &o)?;

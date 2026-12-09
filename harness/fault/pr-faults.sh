@@ -16,11 +16,11 @@ check() { # name expected actual
     if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1: expected [$2] got [$3]"; fails=$((fails + 1)); fi
 }
 probe() { # portal target
-    timeout 30 "$SPIT" --iscsi "$1/$2" --iscsi-initiator "$B" --hold-probe 2>&1 | tail -1
+    timeout 30 "$SPIT" --iscsi "$1/$2" --initiator-iqn "$B" --hold-probe 2>&1 | tail -1
 }
 hold_start() { # name portal target
     mkfifo "$TMP/$1.in"
-    "$SPIT" --iscsi "$2/$3" --iscsi-initiator "$I" --hold 5 < "$TMP/$1.in" > "$TMP/$1.out" 2>&1 &
+    "$SPIT" --iscsi "$2/$3" --initiator-iqn "$I" --hold 5 < "$TMP/$1.in" > "$TMP/$1.out" 2>&1 &
     echo $! > "$TMP/$1.pid"
     exec 9>"$TMP/$1.in"
     sleep 3

@@ -27,6 +27,21 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 /// Prints rows as left-aligned columns two spaces apart; the last column is not padded.
+/// Ends a listing with a rule, the counts and any notes, so a listing with no rows says so instead of
+/// printing a bare header.
+pub fn print_footer(summary: &str, notes: &[String]) {
+    println!("---");
+    println!("{summary}");
+    for note in notes {
+        println!("{note}");
+    }
+}
+
+/// `n` and the noun, singular for one.
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 pub fn print_columns(rows: &[Vec<String>]) {
     let columns = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)

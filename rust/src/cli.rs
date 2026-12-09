@@ -37,13 +37,15 @@ pub struct Config {
     /// `--nvmeof HOST[:PORT]/NQN[/NSID]`, one per NVMe-oF (NVMe/TCP) path.
     pub nvmeof: Vec<String>,
     pub iscsi_initiator: Option<String>,
-    /// The second name of `--iscsi-initiator A,B`: the other host `--compliance` uses for the
+    /// The second name of `--initiator-iqn A,B`: the other host `--compliance` uses for the
     /// persistent reservation cases, so two of its ports are two initiators, as two cluster nodes are.
     pub iscsi_second_initiator: Option<String>,
-    /// `--iscsi-initiator A,B,C`: the name of the unregistered port C, when it is a different initiator.
+    /// `--initiator-iqn A,B,C`: the name of the unregistered port C, when it is a different initiator.
     pub iscsi_third_initiator: Option<String>,
     pub chap_user: Option<String>,
     pub chap_secret_file: Option<PathBuf>,
+    /// `--chap-secret-env NAME`: the environment variable that holds the CHAP secret.
+    pub chap_secret_env: Option<String>,
     /// `--chap-target-user NAME` and `--chap-target-secret-file FILE`: the name and secret spit
     /// expects the target to authenticate itself with, for the mutual CHAP cases of `--compliance`.
     pub chap_target_user: Option<String>,
@@ -120,7 +122,7 @@ fn expand_options(args: Vec<String>) -> Result<Vec<String>> {
     }
     Ok(out)
 }
-/// `--iscsi-initiator A[,B[,C]]`: the name spit logs in with, a second one for the cluster-node cases, and
+/// `--initiator-iqn A[,B[,C]]`: the name spit logs in with, a second one for the cluster-node cases, and
 /// optionally a third for port C, so C is a different initiator from B (an unregistered nexus of its own).
 fn initiators(v: &str) -> Result<(String, Option<String>, Option<String>)> {
     let names: Vec<&str> = v.split(',').map(str::trim).collect();
@@ -133,7 +135,7 @@ fn initiators(v: &str) -> Result<(String, Option<String>, Option<String>)> {
         [a, b, c] if distinct(&[a, b, c]) => {
             Ok((a.to_string(), Some(b.to_string()), Some(c.to_string())))
         }
-        _ => Err("--iscsi-initiator takes IQN, IQN,IQN or IQN,IQN,IQN (different names)".into()),
+        _ => Err("--initiator-iqn takes IQN, IQN,IQN or IQN,IQN,IQN (different names)".into()),
     }
 }
 
@@ -264,6 +266,7 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
         iscsi_third_initiator: None,
         chap_user: None,
         chap_secret_file: None,
+        chap_secret_env: None,
         chap_target_user: None,
         chap_target_secret_file: None,
         chap_initiator_b: None,
@@ -396,7 +399,7 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
                 c.scsi_levels.sort_unstable();
                 c.scsi_levels.dedup();
             }
-            "--iscsi-initiator" => {
+            "--initiator-iqn" => {
                 let (first, second, third) = initiators(v)?;
                 c.iscsi_initiator = Some(first);
                 c.iscsi_second_initiator = second;
@@ -406,6 +409,7 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
             "--iscsi-policy" | "--policy" => c.path_policy = crate::paths::Policy::parse(v)?,
             "--chap-user" => c.chap_user = Some(v.to_string()),
             "--chap-secret-file" => c.chap_secret_file = Some(v.into()),
+            "--chap-secret-env" => c.chap_secret_env = Some(v.to_string()),
             "--chap-target-user" => c.chap_target_user = Some(v.to_string()),
             "--chap-target-secret-file" => c.chap_target_secret_file = Some(v.into()),
             "--chap-initiator-b" => c.chap_initiator_b = Some(v.to_string()),
@@ -643,11 +647,27 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
     if cctv_drop_after.is_some() {
         return Err("--cctv-drop-after requires --cctv".into());
     }
-    if !c.iscsi.is_empty() && c.iscsi_initiator.is_none() {
-        let (name, from) = crate::iscsi::initiator::default_name();
-        println!("# using --iscsi-initiator {name}");
-        println!("#   from {from}; give --iscsi-initiator IQN to override");
-        c.iscsi_initiator = Some(name);
+    if !c.iscsi.is_empty() {
+        let from = match &c.iscsi_initiator {
+            Some(_) => "--initiator-iqn".to_string(),
+            None => {
+                let (name, from) = crate::iscsi::initiator::default_name();
+                c.iscsi_initiator = Some(name);
+                format!("from {from}")
+            }
+        };
+        let mut portals: Vec<&str> = Vec::new();
+        for path in &c.iscsi {
+            let portal = path.split('/').next().unwrap_or(path);
+            if !portals.contains(&portal) {
+                portals.push(portal);
+            }
+        }
+        println!(
+            "# spit's initiator iqn '{}' ({from}) connecting to {}",
+            c.iscsi_initiator.as_deref().unwrap_or_default(),
+            portals.join(", ")
+        );
     }
     let disks = c.files.iter().any(|f| f.starts_with("/dev/"));
     if c.compliance && c.iscsi.is_empty() && c.nvmeof.is_empty() && !disks {
@@ -758,7 +778,7 @@ mod tests {
     #[test]
     fn target_and_portal_name_one_lun_through_every_portal() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let base = ["--iscsi-initiator", "iqn.i", "-c", "r"];
+        let base = ["--initiator-iqn", "iqn.i", "-c", "r"];
         let run = |extra: &[&str]| {
             let mut a = args(extra);
             a.extend(args(&base));

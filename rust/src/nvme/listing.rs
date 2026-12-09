@@ -26,8 +26,14 @@ pub fn discover(hosts: &[String]) -> Result<()> {
         .to_vec(),
     ];
     let mut first = None;
+    let (mut subsystems, mut namespace_count) = (0, 0);
+    let mut empty = Vec::new();
     for host in hosts {
-        for d in discover_subsystems(host)? {
+        let found = discover_subsystems(host)?;
+        if !found.iter().any(|d| d.subtype == 2) {
+            empty.push(host.clone());
+        }
+        for d in found {
             let address = if d.traddr.contains(':') {
                 format!("[{}]:{}", d.traddr, d.trsvcid)
             } else {
@@ -60,6 +66,7 @@ pub fn discover(hosts: &[String]) -> Result<()> {
                 ));
                 continue;
             }
+            subsystems += 1;
             match namespaces(&address, &d.subnqn) {
                 Ok((info, list)) if list.is_empty() => rows.push(row(
                     "-",
@@ -69,6 +76,7 @@ pub fn discover(hosts: &[String]) -> Result<()> {
                     "no active namespaces",
                 )),
                 Ok((info, list)) => {
+                    namespace_count += list.len();
                     for (nsid, ns) in list {
                         first.get_or_insert_with(|| format!("{address}/{}/{nsid}", d.subnqn));
                         rows.push(row(
@@ -87,10 +95,31 @@ pub fn discover(hosts: &[String]) -> Result<()> {
         }
     }
     crate::columns::print_columns(&rows);
+    let (summary, notes) = footer(subsystems, namespace_count, &empty);
+    crate::columns::print_footer(&summary, &notes);
     if let Some(path) = first {
         println!("# run a workload: spit --nvme {path} -c rs0k4q32j4 -t 5");
     }
     Ok(())
+}
+
+/// The line under the table, and a note for each host whose discovery controller reported no NVM subsystem.
+fn footer(subsystems: usize, namespaces: usize, empty: &[String]) -> (String, Vec<String>) {
+    use crate::columns::count;
+    let summary = format!(
+        "{}, {}",
+        count(subsystems, "subsystem", "subsystems"),
+        count(namespaces, "namespace", "namespaces")
+    );
+    let notes = empty
+        .iter()
+        .map(|host| {
+            format!(
+                "{host} reported no NVM subsystems to {DEFAULT_HOSTNQN}: it has none, or none admits this host"
+            )
+        })
+        .collect();
+    (summary, notes)
 }
 
 /// Connects to a subsystem and identifies its controller and every active namespace.
@@ -165,4 +194,15 @@ pub fn report(targets: &[String]) -> Result<()> {
         print!("{}", describe(target)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_empty_listing_says_so() {
+        let (summary, notes) = super::footer(0, 0, &["10.0.0.5:8009".into()]);
+        assert_eq!(summary, "0 subsystems, 0 namespaces");
+        assert!(notes[0].starts_with("10.0.0.5:8009 reported no NVM subsystems"));
+        assert_eq!(super::footer(1, 1, &[]).0, "1 subsystem, 1 namespace");
+    }
 }

@@ -9,6 +9,7 @@ use crate::Result;
 use crate::paths::lanes;
 use crate::paths::{Done, Fabric, Geometry, Io, Transport};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How the pool opens an iSCSI path: the initiator name, and CHAP where a target asks for it.
 pub struct IscsiFabric {
@@ -17,6 +18,11 @@ pub struct IscsiFabric {
     /// The LUN the first path reached (its VPD 0x83 logical unit designators) and that path's label.
     first_lun: Mutex<Option<(String, String)>>,
 }
+
+/// Whether the LUN's details have been printed, and the path lines printed so far: once per run, though the
+/// engine opens the paths twice (to plan, then to run), and a reconnect that logs in the same way says nothing.
+static LUN_SAID: AtomicBool = AtomicBool::new(false);
+static PATHS_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 impl IscsiFabric {
     pub fn new(initiator: &str, chap: Option<(&str, &[u8])>) -> Self {
@@ -27,19 +33,71 @@ impl IscsiFabric {
         }
     }
 
+    /// Says what spit connected to, so whoever reads the output, a person or a tool, knows exactly: a line
+    /// per path with how it logged in (authentication, digests) and its ALUA state, then the LUN's details,
+    /// once.
+    fn say_connected(&self, session: &mut Session, path: &Path, lun: &LunFacts) {
+        let n = &session.negotiated;
+        let digest = |on: bool| if on { "CRC32C" } else { "none" };
+        let line = format!(
+            "# path {} {}: authentication: {}, header digest: {}, data digest: {}, ALUA: {}",
+            path.portal,
+            path.target,
+            super::credentials::authentication(n, self.chap.as_ref().map(|(u, _)| u.as_str())),
+            digest(n.header_digest),
+            digest(n.data_digest),
+            lun.alua
+        );
+        let mut said = PATHS_SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&line) {
+            println!("{line}");
+            said.push(line);
+            if n.chap_algorithm.is_none() {
+                super::credentials::warn_no_authentication(&format!(
+                    "{} {}",
+                    path.portal, path.target
+                ));
+            }
+        }
+        drop(said);
+        if !LUN_SAID.swap(true, Ordering::Relaxed) {
+            let blocks = u128::from(lun.last_lba) + 1;
+            let bytes = blocks * u128::from(lun.block_len);
+            println!(
+                "# LUN {} of {}: {} ({bytes} bytes), {blocks} blocks of {} bytes",
+                path.lun,
+                path.target,
+                crate::columns::human_bytes_u128(bytes),
+                lun.block_len
+            );
+            let serial = scsi::serial(session).unwrap_or_else(|e| format!("not reported ({e})"));
+            match scsi::inquiry(session) {
+                Ok(i) => println!(
+                    "#   vendor: {}, product: {}, revision: {}, serial: {serial}",
+                    i.vendor, i.product, i.revision
+                ),
+                Err(e) => println!("#   INQUIRY failed ({e}), serial: {serial}"),
+            }
+            let ids = lun_ids(&lun.designators);
+            println!(
+                "#   id: {}",
+                if ids.is_empty() {
+                    "none reported (VPD 0x83)".to_string()
+                } else {
+                    ids.join(", ")
+                }
+            );
+        }
+    }
+
     /// spit opens one LUN per run, so every path, however it is named (another portal, another target name,
     /// another LUN number), must reach the LUN the first path reached: the same VPD 0x83 designators for
     /// the logical unit (SPC-3 7.6.3). A LUN that reports none is held to the same geometry in the pool only.
     fn same_lun(&self, path: &Path, designators: &[scsi::Designator]) -> Result<()> {
-        let mut ids: Vec<String> = designators
-            .iter()
-            .filter(|d| d.association == 0)
-            .map(|d| format!("{}:{}", super::report::designator_kind(d.kind), d.value))
-            .collect();
+        let ids = lun_ids(designators);
         if ids.is_empty() {
             return Ok(());
         }
-        ids.sort();
         let id = ids.join(" ");
         let here = format!("{}/{}/{}", path.portal, path.target, path.lun);
         let mut first = self
@@ -73,8 +131,16 @@ impl Fabric for IscsiFabric {
         let mut session = login_with_fallback(path, &self.initiator, chap, "CRC32C,None")?;
         let designators = scsi::designators(&mut session)?;
         self.same_lun(path, &designators)?;
-        session.access_tier = access_tier(&mut session, &designators)?;
+        let (tier, alua) = access_tier(&mut session, &designators)?;
+        session.access_tier = tier;
         let (last, block_len) = scsi::capacity(&mut session)?;
+        let facts = LunFacts {
+            designators,
+            last_lba: last,
+            block_len,
+            alua,
+        };
+        self.say_connected(&mut session, path, &facts);
         Ok((
             session,
             Geometry {
@@ -87,26 +153,52 @@ impl Fabric for IscsiFabric {
     }
 }
 
+/// What spit learned of the LUN on connecting, for the lines it prints.
+struct LunFacts {
+    designators: Vec<scsi::Designator>,
+    last_lba: u64,
+    block_len: u32,
+    alua: String,
+}
+
+/// The LUN's own identifiers in VPD 0x83 (association 0), as `naa:...`, sorted.
+fn lun_ids(designators: &[scsi::Designator]) -> Vec<String> {
+    let mut ids: Vec<String> = designators
+        .iter()
+        .filter(|d| d.association == 0)
+        .map(|d| format!("{}:{}", super::report::designator_kind(d.kind), d.value))
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// The lane tier of a portal, from the ALUA state of the port group it is in: optimized when the group is
 /// active/optimized, non-optimized when it is active/non-optimized or LBA-dependent, and standby otherwise
 /// (standby, unavailable, transitioning, offline). A target that does not report ALUA, or a portal in no
-/// group, counts as optimized.
-fn access_tier(session: &mut Session, designators: &[scsi::Designator]) -> Result<Option<u8>> {
+/// group, counts as optimized. Also the state in words, for the path's line.
+fn access_tier(
+    session: &mut Session,
+    designators: &[scsi::Designator],
+) -> Result<(Option<u8>, String)> {
     let Ok(groups) = scsi::port_groups(session) else {
-        return Ok(None);
+        return Ok((None, "not reported".into()));
     };
     let own = designators
         .iter()
         .find(|d| d.kind == 4 && d.association == 1)
         .and_then(|d| u16::from_str_radix(&d.value, 16).ok());
     let Some(group) = own.and_then(|port| groups.iter().find(|g| g.ports.contains(&port))) else {
-        return Ok(None);
+        return Ok((None, "this port is in no group".into()));
     };
-    Ok(Some(match group.state {
+    let tier = match group.state {
         0x0 => lanes::TIER_OPTIMIZED,
         0x1 | 0x4 => lanes::TIER_NON_OPTIMIZED,
         _ => lanes::TIER_STANDBY,
-    }))
+    };
+    Ok((
+        Some(tier),
+        format!("{} (group {})", scsi::state_name(group.state), group.id),
+    ))
 }
 
 impl Transport for Session {

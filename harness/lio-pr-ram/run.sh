@@ -10,6 +10,6 @@ INITIATORS=${INITIATORS:-"iqn.2026-11.com.stutools:spit-initiator iqn.2026-11.co
 LOG=${1:-/tmp/spit-pr-ram.log}
 SPIT=${SPIT:-$ROOT/rust/target/debug/spit}
 set -- $INITIATORS
-"$SPIT" --iscsi "$PORTAL/$TARGET_IQN" --iscsi-initiator "$1,$2" --compliance >"$LOG" 2>&1 || true
+"$SPIT" --iscsi "$PORTAL/$TARGET_IQN" --initiator-iqn "$1,$2" --compliance >"$LOG" 2>&1 || true
 echo "log: $LOG"
 sed -n '/^SCSI level 3/,/^total/p' "$LOG"

@@ -33,7 +33,7 @@ pub(super) const LOGIN_ITT: u32 = 1;
 pub(super) const LOGIN_CMD_SN: u32 = 0;
 
 /// Values the target chose during login. Digests apply to every PDU after login.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Negotiated {
     pub header_digest: bool,
     pub data_digest: bool,

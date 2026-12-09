@@ -3,60 +3,51 @@
 use super::Backend;
 
 /// The iSCSI and NVMe/TCP examples, printed by -h and by --help all.
-const NETWORK: &str = r#"iSCSI and NVMe/TCP: spit is the client (initiator). A report or workload uses
-one LUN, through one or more paths.
-  --target NAME   the storage target: iqn., eui. or naa. (iSCSI), nqn. (NVMe)
-  --portal HOST[:PORT]  where to connect; port 3260 (NVMe/TCP: 4420)
-  --lun N         the LUN within an iSCSI target (default 0)
-  --nsid N        the NVMe namespace (default: the subsystem's first)
-  --iscsi-initiator IQN  spit's own name, to admit on the target (default:
-                  /etc/iscsi/initiatorname.iscsi or iqn.2026-11.spit:HOSTNAME)
-Names and portals combine: every --target at every --portal, so two names and
-two portals are four paths. --iscsi HOST/IQN[/LUN] adds one exact path.
+const NETWORK: &str = r#"iSCSI and NVMe/TCP: spit is the initiator; each run uses one LUN.
+  --target NAME   iqn., eui. or naa. (iSCSI); nqn. (NVMe)
+  --portal HOST[:PORT][,HOST...]   port 3260 (NVMe/TCP 4420)
+  --lun N         iSCSI LUN (default 0); --nsid N for NVMe (default: first)
+  --initiator-iqn IQN  spit's name, for the target's ACL (default: see Auth)
+  --chap-user NAME   CHAP; the secret in $SPIT_CHAP_SECRET or --chap-secret-file
   T=iqn.2026-10.com.example:lun I=iqn.2026-11.com.example   # used below
 
-Find targets, inspect one (no data read or written), read it:
-  spit --iscsi 10.0.0.1          # list the targets an iSCSI portal reports
-  spit --nvme 10.0.0.5:8009      # list the subsystems (NVMe/TCP discovery)
-  spit --target $T --portal 10.0.0.1      # inspect: identity, ALUA, digests
-  spit --target $T --portal 10.0.0.1 -c rs0k4q32j4 -t 5    # random 4 KiB reads
-  spit --target nqn.2026-10.com.example:subsys --portal 10.0.0.5 -c rs0k4 -t 5
+Discover:
+  spit --iscsi 10.0.0.1
+  spit --nvme 10.0.0.5:8009
 
-One LUN through three portals, as a host sees an active/active/active target.
-Without -c spit inspects every path; with -c it spreads the requests over them,
-and -v reads back every block written, after the run. A path that reaches a
-different LUN (VPD 0x83) stops spit before any I/O.
-  spit --target $T --portal 10.0.0.1,10.0.0.2,10.0.0.3      # a column per path
+Log in and do nothing (prints the LUN and each path's authentication):
+  spit --target $T --portal 10.0.0.1
+  spit --target $T --portal 10.0.0.1,10.0.0.2,10.0.0.3
+
+Log in and run a workload (-v reads back every block written, after the run):
+  spit --target $T --portal 10.0.0.1 -c rs0k4q32j4 -t 5
   spit --target $T --portal 10.0.0.1,10.0.0.2,10.0.0.3 -c rws0k4q32j8 -t 60 -v
   spit --target $T --portal 10.0.0.1,10.0.0.2 --policy fastest -c rs0k4 -t 30
---policy picks among the paths in the best ALUA state (optimized, else
-non-optimized, never standby): rr round robin (default), rrr reverse round
-robin, random (seeded by -R), fastest (lowest recent average latency).
+  spit --target nqn.2026-10.com.example:subsys --portal 10.0.0.5 -c rs0k4 -t 5
+  spit --target $T --portal 10.0.0.1 -c rs0k4 -t 1 -d 20  # print 20 commands
 
-Other ways to name the paths; each command still opens one LUN:
+Log in and test compliance (RFC 7143, SPC, SBC; test LUNs only, it writes):
+  spit --target $T --portal 10.0.0.1 --compliance
+  spit --target $T --portal 10.0.0.1,10.0.0.2 --compliance --scsilevel 3..6
+  spit --iscsi 10.0.0.1 --compliance --compliance-report r.adoc
+  spit --iscsi 10.0.0.1/$T --compliance --initiator-iqn $I:a,$I:b,$I:c
+
+@AUTH@
+  export SPIT_CHAP_SECRET='the-secret'
+  spit --target $T --portal 10.0.0.1 --chap-user alice
+  spit --target $T --portal 10.0.0.1 --chap-user alice --chap-secret-file FILE
+  spit --iscsi 10.0.0.1 --chap-user alice
+  spit --target $T --portal 10.0.0.1 --initiator-iqn $I:host1
+
+Other ways to name the paths (every --target at every --portal; one LUN):
   spit --target $T,iqn.2026-10.com.example:alias --portal 10.0.0.1,10.0.0.2
   spit --target $T --portal 10.0.0.1:3261 --lun 1 -c rs0k64 -t 10
   spit --iscsi 10.0.0.1/$T/1 --iscsi 10.0.0.2:3261/$T/1 -c rs0k64 -t 10
   spit --iscsi 10.0.0.1/$T,4 -c rs0k4q32j4 -t 30     # 4 sessions on 1 portal
-For several LUNs, run one spit per LUN.
 
-Logging in (spit prints the initiator name it uses):
-  spit --target $T --portal 10.0.0.1 --iscsi-initiator $I:host1
-  spit --target $T --portal 10.0.0.1 --chap-user alice --chap-secret-file FILE
-  spit --target $T --portal 10.0.0.1 -c rs0k4 -t 1 -d 20  # print 20 commands
-
-Test against RFC 7143, SPC and SBC. Use test LUNs: the cases write data and
-try to put it back, reset the LUN, take reservations and move ALUA states.
-A bare portal tests LUN 0 of every target it lists, at every address listed.
-  spit --iscsi 10.0.0.1 --compliance
-  spit --target $T --portal 10.0.0.1,10.0.0.2 --compliance --scsilevel 3..6
-  spit --target $T --portal 10.0.0.1 --compliance --compliance-report r.adoc
-  spit --iscsi 10.0.0.1/$T --compliance --iscsi-initiator $I:a,$I:b,$I:c
-
-Hold a reservation across a fault and check it from a second initiator (the
-holder reads status, release or quit from its input):
-  spit --target $T --portal 10.0.0.1 --iscsi-initiator $I:a --hold 1
-  spit --target $T --portal 10.0.0.2 --iscsi-initiator $I:b --hold-probe"#;
+Hold a reservation across a fault; probe it from a second initiator:
+  spit --target $T --portal 10.0.0.1 --initiator-iqn $I:a --hold 1
+  spit --target $T --portal 10.0.0.2 --initiator-iqn $I:b --hold-probe"#;
 
 /// The short overview printed by -h and by a bare run.
 pub(super) fn help() {
@@ -82,8 +73,20 @@ App modes (each prints its report when it ends, or on Ctrl-C):
 More help:
   spit --help all      every option, workload token and backend
   spit --version       print the version"#,
-        NETWORK = NETWORK
+        NETWORK = network()
     );
+}
+
+/// The iSCSI and NVMe/TCP help, with the Auth section's heading naming this host's initiator name, the one
+/// to admit on the target: alone at the end of its line, so it copies cleanly.
+fn network() -> String {
+    let (name, from) = crate::iscsi::initiator::default_name();
+    NETWORK.replace(
+        "@AUTH@",
+        &format!(
+            "Auth: spit's initiator name on this host (from {from}):\n  --initiator-iqn {name}"
+        ),
+    )
 }
 pub(super) fn help_all() {
     println!(
@@ -155,16 +158,16 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself; one LUN per ru
                   with paths and no -c, spit inspects each path (identity,
                   ALUA state, digests; no data read or written) and says
                   whether they are one LUN
-  --iscsi-initiator IQN[,IQN2[,IQN3]]
+  --initiator-iqn IQN[,IQN2[,IQN3]]
                   spit's own name, the one to admit on the target; default:
                   InitiatorName in /etc/iscsi/initiatorname.iscsi, else
                   iqn.2026-11.spit:HOSTNAME (the same every run; printed);
                   --compliance tests reservations between two hosts with IQN2;
                   IQN3 is the unregistered port C, a different initiator from IQN2
                   (without it C shares IQN2's name and differs only by ISID)
-  --chap-user NAME, --chap-secret-file FILE
-                  CHAP login; the secret is read from FILE, which must be
-                  mode 0600 or stricter
+  --chap-user NAME [--chap-secret-file FILE | --chap-secret-env VAR]
+                  CHAP, when the target asks for it. The secret comes from
+                  FILE (mode 0600), VAR or $SPIT_CHAP_SECRET; spit says which
   --chap-target-user NAME, --chap-target-secret-file FILE
                   the name and secret spit expects back for mutual CHAP
                   (--compliance); the secret is read from the file
@@ -323,6 +326,6 @@ for those workflows. See README.md and man spit. Invalid/incomplete I/O fails.
 "There is no Rule 6." - Rob Pike
 Bring back Pluto as a planet."#,
         env!("CARGO_PKG_VERSION"),
-        NETWORK = NETWORK
+        NETWORK = network()
     );
 }

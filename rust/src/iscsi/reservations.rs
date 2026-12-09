@@ -152,7 +152,7 @@ pub(super) fn run(
             SECTION,
             format!("{name} reservations between initiator ports"),
             "not tested: this target takes ports of one IQN for one I_T nexus; give a second name \
-             it admits with --iscsi-initiator IQN,IQN2",
+             it admits with --initiator-iqn IQN,IQN2",
         );
         findings.cluster = None;
         let _ = (a.logout(), b.logout(), c.logout());

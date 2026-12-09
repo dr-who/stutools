@@ -1,4 +1,4 @@
-//! The initiator name spit logs in with when --iscsi-initiator is not given: the host's own
+//! The initiator name spit logs in with when --initiator-iqn is not given: the host's own
 //! (`InitiatorName=` in /etc/iscsi/initiatorname.iscsi, the name open-iscsi uses, so a target that
 //! admits this host admits spit), else one made from the host name.
 

@@ -395,8 +395,15 @@ fn default_help_is_short_and_points_to_full_help() {
     let help = String::from_utf8_lossy(&out.stdout).into_owned();
     let lines = help.lines().count();
     // The iSCSI and NVMe/TCP examples are in the default help as well; the rest is in --help all.
-    assert!(lines <= 70, "default help is {lines} lines:\n{help}");
-    for line in help.lines() {
+    assert!(lines <= 76, "default help is {lines} lines:\n{help}");
+    // Under Auth, this host's initiator name, as long as the host's name makes it.
+    let all: Vec<&str> = help.lines().collect();
+    let auth = all
+        .iter()
+        .position(|l| l.starts_with("Auth: "))
+        .expect("an Auth section");
+    assert!(all[auth + 1].starts_with("  --initiator-iqn "), "{help}");
+    for (_, line) in all.iter().enumerate().filter(|(i, _)| *i != auth + 1) {
         assert!(
             line.chars().count() <= 80,
             "default help line over 80 columns:\n{line}"
@@ -410,6 +417,7 @@ fn default_help_is_short_and_points_to_full_help() {
     let full = String::from_utf8_lossy(&spit_in(&std::env::temp_dir(), &["--help", "all"]).stdout)
         .into_owned();
     assert!(full.contains("WORKLOAD TOKENS"));
+    assert!(full.lines().any(|l| l.starts_with("Auth: ")));
     assert!(full.contains("APPLICATION MODES"));
 }
 

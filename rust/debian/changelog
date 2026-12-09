@@ -1,3 +1,17 @@
+stutools (3.0.1-1) unstable; urgency=medium
+
+  * One LUN through 1 to N portals: --target, --portal, --lun, --nsid, --policy.
+  * -v reads back every block written, after the run, and after Ctrl-C.
+  * Connecting prints the LUN and each path's authentication; none warns.
+  * CHAP secret from SPIT_CHAP_SECRET, --chap-secret-env or --chap-secret-file.
+  * Connecting says spit's initiator IQN and the portals; spit -h shows the IQN.
+  * Listings end with a count: 0 targets is said.
+  * iSCSI timeouts: 15 s login, 30 s command, 120 s with no path.
+  * Compliance: ALUA, reservations, COMPARE AND WRITE, offloads, by clause.
+  * Linux, macOS and Windows on x86_64 and arm64; FreeBSD.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 15:20:00 +1300
+
 stutools (2.3.0-1) unstable; urgency=medium
 
   * --scsilevel judges at SCSI levels 3 to 6 (SPC-n with SBC-n), each

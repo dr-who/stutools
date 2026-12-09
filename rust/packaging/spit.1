@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 2.3.0" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.1" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -59,7 +59,7 @@ the address to connect to (HOST[:PORT]; the port defaults to 3260 or 4420),
 the LUN within an iSCSI target (default 0), and
 .B \-\-nsid
 the NVMe namespace (default: the subsystem's first active one).
-.B \-\-iscsi\-initiator
+.B \-\-initiator\-iqn
 is spit's own name, the one to admit on the target. Several
 names and portals combine: every name at every portal, so two names and two
 portals are four paths. A report or workload uses one LUN, through all its
@@ -123,12 +123,14 @@ own ISID and TCP connection):
 .PP
 For several LUNs, run one spit per LUN.
 .PP
-Log in under another initiator name, with CHAP, and print the first 20
-commands sent:
+CHAP, another initiator name, the first 20 commands:
 .PP
 .nf
-  spit \-\-target $T \-\-portal 10.0.0.1 \-\-iscsi\-initiator $I:host1
+  export SPIT_CHAP_SECRET='the\-secret'
+  spit \-\-target $T \-\-portal 10.0.0.1 \-\-chap\-user alice
   spit \-\-target $T \-\-portal 10.0.0.1 \-\-chap\-user alice \-\-chap\-secret\-file FILE
+  spit \-\-iscsi 10.0.0.1 \-\-chap\-user alice
+  spit \-\-target $T \-\-portal 10.0.0.1 \-\-initiator\-iqn $I:host1
   spit \-\-target $T \-\-portal 10.0.0.1 \-c rs0k4 \-t 1 \-d 20
 .fi
 .PP
@@ -142,7 +144,7 @@ cases use as three cluster nodes. Use test LUNs (see
   spit \-\-iscsi 10.0.0.1 \-\-nvme 10.0.0.5 \-\-compliance
   spit \-\-target $T \-\-portal 10.0.0.1,10.0.0.2 \-\-compliance \-\-scsilevel 3..6
   spit \-\-target $T \-\-portal 10.0.0.1 \-\-compliance \-\-compliance\-report r.adoc
-  spit \-\-iscsi 10.0.0.1/$T \-\-compliance \-\-iscsi\-initiator $I:a,$I:b,$I:c
+  spit \-\-iscsi 10.0.0.1/$T \-\-compliance \-\-initiator\-iqn $I:a,$I:b,$I:c
 .fi
 .PP
 Hold a persistent reservation (type 1, Write Exclusive) on one portal, then
@@ -155,8 +157,8 @@ and
 on its standard input:
 .PP
 .nf
-  spit \-\-target $T \-\-portal 10.0.0.1 \-\-iscsi\-initiator $I:a \-\-hold 1
-  spit \-\-target $T \-\-portal 10.0.0.2 \-\-iscsi\-initiator $I:b \-\-hold\-probe
+  spit \-\-target $T \-\-portal 10.0.0.1 \-\-initiator\-iqn $I:a \-\-hold 1
+  spit \-\-target $T \-\-portal 10.0.0.2 \-\-initiator\-iqn $I:b \-\-hold\-probe
 .fi
 .SH OPTIONS
 .TP
@@ -216,12 +218,12 @@ discovery; the standard NVMe/TCP discovery port is 8009, so give HOST:8009 for
 a discovery controller there.
 \-\-nvmeof is the same option.
 .TP
-.BI \-\-iscsi\-initiator " IQN[,IQN2[,IQN3]]"
+.BI \-\-initiator\-iqn " IQN[,IQN2[,IQN3]]"
 spit's own name, the one to admit on the target (it is not the target's
 name). The default is InitiatorName in /etc/iscsi/initiatorname.iscsi, so a
 target that admits this host admits spit; without that file,
 iqn.2026\-11.spit:HOSTNAME, from the system host name, so it is the same every
-run. spit prints the name it uses. With IQN2, a second name the
+run. spit prints the name it uses, and spit \-h shows this host's default. With IQN2, a second name the
 target admits, \-\-compliance tests persistent reservations between two
 initiators, as between two cluster nodes; with one name its ports differ
 only by ISID, as one host's MPIO paths do. IQN3 is the unregistered port C,
@@ -237,7 +239,7 @@ O_EXCL, so a disk in use is refused; a dm\-multipath device is tested through
 its paths, each host adapter an initiator port and each disk port a target
 port, which gives the reservation cases two hosts. It
 needs no other options; a CHAP target is tested past login only with
-\-\-chap\-user and \-\-chap\-secret\-file. The cases cover every command
+\-\-chap\-user. The cases cover every command
 Windows sends to a disk through MPIO, NTFS and Failover Clustering:
 discovery (INQUIRY and its VPD pages, READ CAPACITY, MODE SENSE), reads and
 writes with FUA, cache flushes, VERIFY, UNMAP (TRIM), ODX token copies,
@@ -273,9 +275,10 @@ rule at every level, and a requirement whose clause the level's editions do
 not have (the feature sets before SPC\-5 and SBC\-4, for example) only
 informs. iSCSI, SAM\-6 and NVMe cases hold at every level.
 .TP
-.BI \-\-chap\-user " NAME" " \-\-chap\-secret\-file" " FILE"
-Log in with CHAP. The secret is read from FILE, never from the command line;
-FILE must be mode 0600 or stricter.
+.BI \-\-chap\-user " NAME" " [\-\-chap\-secret\-file" " FILE" " | \-\-chap\-secret\-env" " VAR" ]
+CHAP, when the target asks for it. The secret comes from FILE (mode 0600 or
+stricter), VAR, or SPIT_CHAP_SECRET, never the command line; spit says which.
+Each path prints its authentication; a login with none is a warning.
 .TP
 .BI \-\-chap\-target\-user " NAME" " \-\-chap\-target\-secret\-file" " FILE"
 The name and secret spit expects the target to answer with, for the mutual

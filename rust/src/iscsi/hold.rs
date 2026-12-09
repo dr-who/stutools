@@ -26,7 +26,7 @@ pub fn run(config: &Config) -> Result<()> {
     let initiator = config
         .iscsi_initiator
         .as_deref()
-        .ok_or("--hold needs --iscsi-initiator IQN")?;
+        .ok_or("--hold needs --initiator-iqn IQN")?;
     let mut s = open(&path, initiator, None, ISID_A)?;
     match config.hold {
         None => {
