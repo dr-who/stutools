@@ -739,7 +739,16 @@ fn build_plans(
     } in checked
     {
         let path = &target.path;
-        let hostid = random_hostid()?;
+        // Only an NVMe/TCP path needs a host identifier; a file or iSCSI target must not depend on one.
+        let hostid = if target
+            .paths
+            .iter()
+            .any(|p| matches!(p, PathSpec::Nvmeof(_)))
+        {
+            random_hostid()?
+        } else {
+            [0; 16]
+        };
         let paths = (!target.paths.is_empty()).then(|| PathPlan {
             paths: target.paths.clone(),
             initiator: c.iscsi_initiator.clone().unwrap_or_default(),

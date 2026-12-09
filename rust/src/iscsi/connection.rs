@@ -146,6 +146,14 @@ impl Transport for Session {
         Session::poll_within(self, wait)
     }
 
+    fn socket(&self) -> Option<crate::paths::wait::Socket> {
+        Session::socket(self)
+    }
+
+    fn step(&mut self) -> Result<Option<Done>> {
+        Session::step(self)
+    }
+
     fn failure(&self, io: Io, done: &Done) -> String {
         let op = if io.write { "WRITE(10)" } else { "READ(10)" };
         scsi::check_status(op, done.status, &done.sense[..done.sense_len]).unwrap_err()

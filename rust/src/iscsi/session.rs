@@ -300,6 +300,27 @@ impl Session {
             {
                 return Err(no_answer(limit));
             }
+            if let Some(done) = self.handle_one()? {
+                return Ok(done);
+            }
+        }
+    }
+
+    /// Reads one PDU, whose start has already arrived, and handles it: data in, an R2T answered with the data
+    /// it asks for, a NOP-In answered. Some when it finished a command. A pool that waits on all its paths at
+    /// once calls this for the path whose socket has data, so no path waits behind another.
+    pub fn step(&mut self) -> Result<Option<Done>> {
+        self.handle_one()
+    }
+
+    /// The socket this session's PDUs arrive on.
+    pub fn socket(&self) -> Option<crate::paths::wait::Socket> {
+        crate::paths::wait::socket_of(&self.stream)
+    }
+
+    /// Reads one PDU and handles it: Some when it finished a command.
+    fn handle_one(&mut self) -> Result<Option<Done>> {
+        {
             let bhs = self.recv()?;
             let itt = pdu::be32(&bhs, 16);
             let find = |s: &Self| {
@@ -339,14 +360,14 @@ impl Session {
                         let tag = inf.tag;
                         self.last_received = inf.received;
                         self.inflight.swap_remove(idx);
-                        return Ok(Done {
+                        return Ok(Some(Done {
                             code: 0,
                             tag,
                             status,
                             unavailable: false,
                             sense: [0; SENSE_CAPACITY],
                             sense_len: 0,
-                        });
+                        }));
                     }
                 }
                 pdu::SCSI_RESPONSE => {
@@ -369,14 +390,14 @@ impl Session {
                     let unavailable = inf.sense_len >= 14
                         && inf.sense[12] == 0x04
                         && matches!(inf.sense[13], 0x0a..=0x0c);
-                    return Ok(Done {
+                    return Ok(Some(Done {
                         code: 0,
                         tag: inf.tag,
                         status: bhs[3],
                         unavailable,
                         sense: inf.sense,
                         sense_len: inf.sense_len,
-                    });
+                    }));
                 }
                 pdu::R2T => {
                     let idx = find(self)?;
@@ -403,6 +424,7 @@ impl Session {
                 other => return Err(format!("unexpected PDU opcode {other:#x}")),
             }
         }
+        Ok(None)
     }
 
     /// Sends the write data an R2T asks for, from the command's buffer, in PDUs the target accepts.

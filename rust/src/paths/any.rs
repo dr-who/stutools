@@ -120,6 +120,20 @@ impl Transport for AnySession {
         }
     }
 
+    fn socket(&self) -> Option<super::wait::Socket> {
+        match self {
+            AnySession::Iscsi(s) => Transport::socket(s),
+            AnySession::Nvmeof(s) => Transport::socket(s),
+        }
+    }
+
+    fn step(&mut self) -> Result<Option<Done>> {
+        match self {
+            AnySession::Iscsi(s) => Transport::step(s),
+            AnySession::Nvmeof(s) => Transport::step(s),
+        }
+    }
+
     fn tick(&mut self) -> Result<()> {
         match self {
             AnySession::Iscsi(s) => Transport::tick(s),

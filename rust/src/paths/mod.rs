@@ -7,6 +7,7 @@ pub mod any;
 pub mod lanes;
 pub mod pool;
 pub mod stats;
+pub mod wait;
 
 pub use any::{MultiPool, PathSpec, open_paths};
 pub use lanes::Policy;

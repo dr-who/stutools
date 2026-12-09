@@ -87,6 +87,15 @@ pub trait Transport {
         let _ = wait;
         self.poll()
     }
+    /// The socket this path's replies arrive on, so the pool can wait on all its paths at once. None: the pool
+    /// waits on this path alone, with `poll_within`.
+    fn socket(&self) -> Option<super::wait::Socket> {
+        None
+    }
+    /// Reads and handles the one reply that has started to arrive: Some when it finished a command.
+    fn step(&mut self) -> Result<Option<Done>> {
+        self.poll().map(Some)
+    }
     /// Called on every pass of the scheduler, so a path the policy has stopped choosing still does its
     /// housekeeping (keep-alive). An error takes the path down.
     fn tick(&mut self) -> Result<()> {
@@ -146,6 +155,9 @@ pub struct Pool<F: Fabric> {
     slot_dumped: Vec<bool>,
     free: Vec<usize>,
     retry: Vec<usize>,
+    /// The sockets of the busy paths, waited on together, and the path to look at first next time.
+    watch: super::wait::Watch,
+    next_wait: usize,
     in_flight: usize,
     /// The path the last write used. A verify read avoids it.
     last_write_path: Option<usize>,
@@ -204,6 +216,8 @@ impl<F: Fabric> Pool<F> {
             slot_dumped: Vec::new(),
             free: Vec::new(),
             retry: Vec::new(),
+            watch: super::wait::Watch::with_capacity(paths.len()),
+            next_wait: 0,
             in_flight: 0,
             paths: paths.to_vec(),
             down_at: vec![None; paths.len()],
@@ -293,6 +307,79 @@ impl<F: Fabric> Pool<F> {
                 .saturating_sub(started.elapsed())
                 .max(Duration::from_millis(1)),
             None => limit,
+        }
+    }
+
+    /// Waits for the next reply on any path with commands in flight, and reads it: the path, and what it said
+    /// (Some when a command finished; an error takes the path down). None when the wait ended with nothing to
+    /// read. All the busy paths are waited on together: waiting on one alone stalls the others (see
+    /// `paths::wait`). A transport that cannot be waited on that way is waited on alone, the first busy one.
+    #[allow(clippy::type_complexity)]
+    fn next_reply(
+        &mut self,
+    ) -> std::result::Result<Option<(usize, Result<Option<Done>>)>, Failure> {
+        let Some(first) = (0..self.sessions.len())
+            .find(|&i| self.sessions[i].as_ref().is_some_and(|s| s.inflight() > 0))
+        else {
+            return Err(Failure::from(io::Error::other(
+                "requests in flight on no path",
+            )));
+        };
+        // The busy path whose oldest command runs out of time first, and how soon.
+        let mut soonest = (first, self.failover_wait(first));
+        let mut together = super::wait::SUPPORTED;
+        self.watch.clear();
+        for p in 0..self.sessions.len() {
+            let Some(session) = self.sessions[p].as_ref().filter(|s| s.inflight() > 0) else {
+                continue;
+            };
+            let socket = session.socket();
+            let wait = self.failover_wait(p);
+            if wait < soonest.1 {
+                soonest = (p, wait);
+            }
+            match socket {
+                Some(socket) => self.watch.add(p, socket),
+                None => together = false,
+            }
+        }
+        if !together {
+            let wait = self.failover_wait(first);
+            let polled = self.sessions[first].as_mut().map_or_else(
+                || Err("path has no session".into()),
+                |s| s.poll_within(wait).map(Some),
+            );
+            return Ok(Some((first, polled)));
+        }
+        match self.watch.wait(soonest.1, self.next_wait) {
+            Ok(Some(p)) => {
+                self.next_wait = p + 1;
+                let polled = self.sessions[p]
+                    .as_mut()
+                    .map_or_else(|| Err("path has no session".into()), |s| s.step());
+                Ok(Some((p, polled)))
+            }
+            Ok(None) => {
+                // Nothing arrived in time. A wait cut short (a signal) just waits again; otherwise the path whose
+                // oldest command has waited its limit is taken down, and its commands are sent again.
+                let (p, _) = soonest;
+                if self.failover_wait(p) > Duration::from_millis(1) {
+                    return Ok(None);
+                }
+                let limit = if self.lanes.usable_count() < 2 {
+                    COMMAND_TIMEOUT
+                } else {
+                    FAILOVER_AFTER
+                };
+                Ok(Some((
+                    p,
+                    Err(format!(
+                        "no answer to the command within {:.1} s",
+                        limit.as_secs_f64()
+                    )),
+                )))
+            }
+            Err(e) => Err(Failure::from(e)),
         }
     }
 
@@ -559,26 +646,15 @@ impl<F: Fabric> Pool<F> {
                 }
                 continue;
             }
-            // Wait for the first finished command on any session with work in flight.
-            let Some(p) = (0..self.sessions.len())
-                .find(|&i| self.sessions[i].as_ref().is_some_and(|s| s.inflight() > 0))
-            else {
-                return Err(Failure::from(io::Error::other(
-                    "requests in flight on no path",
-                )));
-            };
-            let wait = self.failover_wait(p);
+            // Wait for the next reply on any path with commands in flight.
             let mark = crate::allocation::count_now();
-            let polled = match self.sessions[p].as_mut() {
-                Some(session) => session.poll_within(wait),
-                None => Err("path has no session".into()),
+            let Some((p, polled)) = self.next_reply()? else {
+                continue;
             };
-            if polled.is_err() {
-                // The error text of a path that failed is failover bookkeeping, not I/O.
-                crate::allocation::forgive_since(mark);
-            }
             let done = match polled {
-                Ok(done) => done,
+                Ok(Some(done)) => done,
+                // A reply that finished nothing (an R2T answered, a NOP-In, part of a read's data).
+                Ok(None) => continue,
                 Err(e) => {
                     // The connection dropped, or its oldest command waited too long: take the path down;
                     // its commands are re-sent.
