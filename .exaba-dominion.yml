@@ -1,0 +1,83 @@
+# Dominion CI: the stutools RPM (Rust spit; the C tree is obsolete and not packaged) for Rocky 9
+# and 10 on x86_64, aarch64 and ppc64le, into internal-tools-rpm. Each cell builds a CI image of
+# its distro, runs the rust/Makefile targets in it, then installs the RPMs on a clean image of the
+# distro and publishes them only if spit runs. x86_64 builds once per CPU level: x86-64-v2 into
+# leaf x86_64 (every EL host), x86-64-v3 into leaf x86_64_v3 (hosts that opt in). The package
+# arch stays x86_64 — dnf knows no x86_64_v3 — and only the filename names the leaf, which
+# Dominion routes on. No shared caches: crates are fetched every build.
+# main and v* tags build on their own; any other branch from the Run button, into dev/<branch>.
+# The version comes from rust/Cargo.toml + stutools.spec: bump it before tagging, as a rebuild of
+# the same version replaces its RPMs.
+name: stutools
+
+stages:
+  - matrix:
+      arch: [x86_64, aarch64, ppc64le]
+      dist: [rocky9, rocky10]
+    pool: "docker-$MATRIX_ARCH"
+    post:
+      - name: cleanup
+        cleanup:
+          workspace: true
+    stages:
+      # Layer-cached on the agent, never pushed. Cargo's home is world-writable: stages run as the agent's uid.
+      - name: image
+        timeout: 30m
+        script: |
+          docker build --pull --build-arg "BASE=rockylinux/rockylinux:${MATRIX_DIST#rocky}" -t "stutools-ci-$MATRIX_DIST:local" - <<'EOF'
+          ARG BASE=rockylinux/rockylinux:10
+          FROM ${BASE}
+          RUN dnf -y --setopt=tsflags=nodocs install gcc make git rpm-build libaio-devel python3 && dnf clean all
+          ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH CARGO_INCREMENTAL=0
+          RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
+                --default-toolchain 1.97.1 --component rustfmt --component clippy && \
+              chmod -R a+rwX /usr/local/cargo /usr/local/rustup
+          EOF
+
+      # seccomp=unconfined: the tests drive io_uring, which docker's default profile refuses.
+      - container: { image: "stutools-ci-$MATRIX_DIST:local", pull: never, args: ["--security-opt=seccomp=unconfined"] }
+        stages:
+          - name: check
+            when: "MATRIX_ARCH == 'x86_64' && MATRIX_DIST == 'rocky10'"
+            timeout: 15m
+            script: make -C rust check
+
+          - name: test
+            timeout: 30m
+            script: make -C rust test
+
+          - name: rpm
+            timeout: 30m
+            script: |
+              case $MATRIX_ARCH in x86_64) levels="x86-64-v2:x86_64 x86-64-v3:x86_64_v3" ;; *) levels="generic:$MATRIX_ARCH" ;; esac
+              mkdir -p out
+              for level in $levels; do
+                cpu=${level%%:*} leaf=${level#*:}
+                rm -rf rust/dist
+                if [ "$cpu" = generic ]; then unset RUSTFLAGS; else export RUSTFLAGS="-C target-cpu=$cpu"; fi
+                make -C rust all
+                python3 rust/packaging/build.py rpm
+                for rpm in rust/dist/*."$(uname -m)".rpm; do
+                  cp "$rpm" "out/$(basename "$rpm" ".$(uname -m).rpm").$leaf.rpm"
+                done
+              done
+
+      # On the agent: each RPM installed on a clean image of the distro, as a host would get it.
+      - name: install
+        timeout: 15m
+        script: |
+          docker run --rm -i --pull always --security-opt label=disable --security-opt seccomp=unconfined \
+            -v "$PWD/out:/rpms:ro" "rockylinux/rockylinux:${MATRIX_DIST#rocky}" bash -s <<'EOF'
+          set -euo pipefail
+          for rpm in /rpms/*.rpm; do
+            echo "== $rpm"
+            dnf -y -q install "$rpm"
+            rpm -V stutools
+            spit --help >/dev/null
+            spit -f /tmp/scratch.img -G 1MiB -c ws1k4q8j4x1 -v -K 0,256
+            dnf -y -q remove stutools
+          done
+          EOF
+        outputs:
+          artifacts:
+            rpm: { repo: internal-tools-rpm, path: "out/*.rpm" }
