@@ -108,11 +108,10 @@ pub fn login_with_fallback(
 }
 
 /// What a login refused for want of CHAP says to do.
-pub const NEEDS_CHAP: &str =
-    "the target needs CHAP; give --chap-user NAME --chap-secret-file FILE (spit -h shows how)";
+pub const NEEDS_CHAP: &str = "the target needs CHAP; give --chap-user NAME, and the secret in SPIT_CHAP_SECRET or --chap-secret-file FILE";
 /// What a refused CHAP login says, before the user name.
 pub const CHAP_REFUSED: &str = "the target refused CHAP as";
-const CHECK_CHAP: &str = "check --chap-user and the secret in --chap-secret-file";
+pub const CHECK_CHAP: &str = "check --chap-user and the secret";
 
 /// How a login authenticated, for the `authentication:` spit prints for every path: none, or CHAP, its
 /// algorithm and user, and the target's name when it proved itself too (mutual CHAP).

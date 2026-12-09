@@ -224,8 +224,33 @@ pub(super) fn value<'a>(text: &'a [(String, String)], key: &str) -> Option<&'a s
 /// characters of any other error.
 pub(super) fn reason(error: &str) -> String {
     match error.find('(') {
-        Some(i) => error[i + 1..].trim_end_matches(')').to_string(),
+        Some(i) => error[i + 1..]
+            .split(')')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
         None => error.chars().take(40).collect(),
+    }
+}
+
+/// The local address a connection comes from, as the target sees it (unless NAT is in the way).
+pub(super) fn local_address(stream: &TcpStream) -> String {
+    stream
+        .local_addr()
+        .map_or_else(|_| "this host".into(), |a| a.ip().to_string())
+}
+
+/// A read error where the target closed the connection without answering: say that it may admit only some
+/// initiator addresses, and which address spit connects from.
+fn closed_hint(text: String, e: &std::io::Error, stream: &TcpStream) -> String {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted => format!(
+            "{text}: the target closed the connection without answering; it may admit only some \
+             initiator addresses (spit connects from {})",
+            local_address(stream)
+        ),
+        _ => text,
     }
 }
 
@@ -248,7 +273,7 @@ pub(super) fn read_login_pdu(stream: &mut TcpStream) -> Result<Vec<u8>> {
     let mut bhs = [0u8; BHS_LEN];
     stream
         .read_exact(&mut bhs)
-        .map_err(|e| read_error("reading login response header", &e))?;
+        .map_err(|e| closed_hint(read_error("reading login response header", &e), &e, stream))?;
     let mut pdu = bhs.to_vec();
     pdu.resize(BHS_LEN + pdu::padded(pdu::data_len(&bhs)), 0);
     stream
@@ -274,14 +299,34 @@ pub(super) fn exchange(
         ));
     }
     if response.status != (0, 0) {
-        return Err(refused(response.status));
+        let mut e = refused(response.status);
+        let name = value(&request.text, "InitiatorName").map_or(String::new(), |n| format!(" {n}"));
+        let from = local_address(stream);
+        match response.status {
+            (2, 2) => {
+                e += &format!(
+                    ": the target does not admit initiator{name} from {from}; add the name to its \
+                     ACL, or this address to its allowed initiators"
+                )
+            }
+            // Some targets (istgt) answer an initiator they do not admit as if the target did not exist.
+            (2, 3) => {
+                e += &format!(": no such target, or it does not admit initiator{name} from {from}")
+            }
+            _ => {}
+        }
+        return Err(e);
     }
     Ok((response, raw))
 }
 
+/// The CHAP algorithms spit offers, strongest first, as open-iscsi does: SHA3-256, SHA-256, SHA-1, MD5. A FIPS
+/// target that refuses MD5 picks a SHA.
+pub const CHAP_OFFER: &str = "8,7,6,5";
+
 /// Logs in to `target` through `portal`. Without `chap`, the login skips security and starts at
 /// operational negotiation (RFC 7143 6.3.1). With `chap = Some((user, secret))`, it runs the CHAP
-/// exchange in the security stage first, with MD5 (CHAP_A=5).
+/// exchange in the security stage first, offering `CHAP_OFFER`.
 /// `digest` is what the initiator offers for HeaderDigest and DataDigest, such as "CRC32C,None".
 pub fn login(
     portal: &str,
@@ -290,7 +335,7 @@ pub fn login(
     chap: Option<(&str, &[u8])>,
     digest: &str,
 ) -> Result<Session> {
-    login_with_offer(portal, target, initiator, chap, digest, "5,6")
+    login_with_offer(portal, target, initiator, chap, digest, CHAP_OFFER)
 }
 
 /// `login`, with the CHAP algorithms offered given explicitly, in order of preference (CHAP_A).
@@ -347,7 +392,15 @@ pub fn negotiate(
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     keys.extend(offer.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    let session = login_with_keys(portal, target, initiator, random_isid(), chap, "5,6", keys)?;
+    let session = login_with_keys(
+        portal,
+        target,
+        initiator,
+        random_isid(),
+        chap,
+        CHAP_OFFER,
+        keys,
+    )?;
     let negotiated = session.negotiated.clone();
     session.logout()?;
     Ok(negotiated)
@@ -399,99 +452,24 @@ pub(super) fn establish(
         keys,
     } = plan;
     let mut stream = connect_stream(portal)?;
-    let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
-        list.iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    };
     let mut exp_stat_sn = 0u32;
     let mut chap_algorithm = None;
     let mut chap_challenge = None;
     let mut target_chap_name = None;
-    if let Some((user, secret)) = chap {
-        let (r1, _) = exchange(
+    if let Some(credentials) = chap {
+        let done = chap_stage(
             &mut stream,
-            &LoginRequest {
-                isid,
-                tsih: 0,
-                cid: 0,
-                itt: LOGIN_ITT,
-                cmd_sn: LOGIN_CMD_SN,
-                exp_stat_sn,
-                current: Stage::Security,
-                next: Stage::Security,
-                transit: false,
-                text: pairs(&[
-                    ("InitiatorName", initiator),
-                    ("TargetName", target),
-                    ("SessionType", "Normal"),
-                    ("AuthMethod", "CHAP"),
-                ]),
-            },
+            isid,
+            initiator,
+            Some(target),
+            credentials,
+            chap_offer,
+            mutual,
         )?;
-        exp_stat_sn = r1.stat_sn.wrapping_add(1);
-        let (r2, _) = exchange(
-            &mut stream,
-            &LoginRequest {
-                isid,
-                tsih: 0,
-                cid: 0,
-                itt: LOGIN_ITT,
-                cmd_sn: LOGIN_CMD_SN,
-                exp_stat_sn,
-                current: Stage::Security,
-                next: Stage::Security,
-                transit: false,
-                text: pairs(&[("CHAP_A", chap_offer)]),
-            },
-        )?;
-        exp_stat_sn = r2.stat_sn.wrapping_add(1);
-        let identifier = value(&r2.text, "CHAP_I")
-            .and_then(|v| v.parse::<u8>().ok())
-            .ok_or("target did not send CHAP_I")?;
-        let challenge =
-            chap::decode_binary(value(&r2.text, "CHAP_C").ok_or("target did not send CHAP_C")?)?;
-        let algorithm = value(&r2.text, "CHAP_A")
-            .and_then(|v| v.parse::<u32>().ok())
-            .ok_or("target did not choose a CHAP algorithm")?;
-        chap_algorithm = Some(algorithm);
-        let answer =
-            chap::response(algorithm, identifier, secret, &challenge).ok_or_else(|| {
-                format!("target chose CHAP_A {algorithm}, which this initiator does not implement")
-            })?;
-        let mut text = pairs(&[("CHAP_N", user), ("CHAP_R", &answer)]);
-        if let Some(m) = mutual {
-            let encoded = if m.base64 {
-                chap::encode_base64(m.challenge)
-            } else {
-                chap::encode_hex(m.challenge)
-            };
-            text.push(("CHAP_I".into(), m.identifier.to_string()));
-            text.push(("CHAP_C".into(), encoded));
-        }
-        chap_challenge = Some(challenge);
-        let (r3, _) = exchange(
-            &mut stream,
-            &LoginRequest {
-                isid,
-                tsih: 0,
-                cid: 0,
-                itt: LOGIN_ITT,
-                cmd_sn: LOGIN_CMD_SN,
-                exp_stat_sn,
-                current: Stage::Security,
-                next: Stage::Operational,
-                transit: true,
-                text,
-            },
-        )?;
-        exp_stat_sn = r3.stat_sn.wrapping_add(1);
-        if let Some(m) = mutual {
-            target_chap_name = Some(check_mutual(algorithm, secret, &m, &r3.text)?);
-        }
-        if !r3.transit {
-            return Err("target did not accept CHAP and stay in the security stage".into());
-        }
+        exp_stat_sn = done.exp_stat_sn;
+        chap_algorithm = Some(done.algorithm);
+        chap_challenge = Some(done.challenge);
+        target_chap_name = done.target_name;
     }
     let own_max_recv = value(&keys, "MaxRecvDataSegmentLength")
         .and_then(|v| v.parse::<usize>().ok())
@@ -574,6 +552,128 @@ fn negotiated_length(
         .unwrap_or(default)
 }
 
+/// What the CHAP exchange settled: the next ExpStatSN, the algorithm, the target's challenge, and its name
+/// when it proved itself too (mutual CHAP).
+pub(super) struct ChapDone {
+    pub exp_stat_sn: u32,
+    pub algorithm: u32,
+    pub challenge: Vec<u8>,
+    pub target_name: Option<String>,
+}
+
+/// The CHAP exchange of the security stage (RFC 7143 12.1.3), up to the target's transit to the operational
+/// stage. `target` is None for a discovery session.
+pub(super) fn chap_stage(
+    stream: &mut TcpStream,
+    isid: [u8; 6],
+    initiator: &str,
+    target: Option<&str>,
+    (user, secret): (&str, &[u8]),
+    chap_offer: &str,
+    mutual: Option<Mutual>,
+) -> Result<ChapDone> {
+    let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let first = match target {
+        Some(target) => pairs(&[
+            ("InitiatorName", initiator),
+            ("TargetName", target),
+            ("SessionType", "Normal"),
+            ("AuthMethod", "CHAP"),
+        ]),
+        None => pairs(&[
+            ("InitiatorName", initiator),
+            ("SessionType", "Discovery"),
+            ("AuthMethod", "CHAP"),
+        ]),
+    };
+    let mut target_name = None;
+    let (r1, _) = exchange(
+        stream,
+        &LoginRequest {
+            isid,
+            tsih: 0,
+            cid: 0,
+            itt: LOGIN_ITT,
+            cmd_sn: LOGIN_CMD_SN,
+            exp_stat_sn: 0,
+            current: Stage::Security,
+            next: Stage::Security,
+            transit: false,
+            text: first,
+        },
+    )?;
+    let mut exp_stat_sn = r1.stat_sn.wrapping_add(1);
+    let (r2, _) = exchange(
+        stream,
+        &LoginRequest {
+            isid,
+            tsih: 0,
+            cid: 0,
+            itt: LOGIN_ITT,
+            cmd_sn: LOGIN_CMD_SN,
+            exp_stat_sn,
+            current: Stage::Security,
+            next: Stage::Security,
+            transit: false,
+            text: pairs(&[("CHAP_A", chap_offer)]),
+        },
+    )?;
+    exp_stat_sn = r2.stat_sn.wrapping_add(1);
+    let identifier = value(&r2.text, "CHAP_I")
+        .and_then(|v| v.parse::<u8>().ok())
+        .ok_or("target did not send CHAP_I")?;
+    let challenge =
+        chap::decode_binary(value(&r2.text, "CHAP_C").ok_or("target did not send CHAP_C")?)?;
+    let algorithm = value(&r2.text, "CHAP_A")
+        .and_then(|v| v.parse::<u32>().ok())
+        .ok_or("target did not choose a CHAP algorithm")?;
+    let answer = chap::response(algorithm, identifier, secret, &challenge).ok_or_else(|| {
+        format!("target chose CHAP_A {algorithm}, which this initiator does not implement")
+    })?;
+    let mut text = pairs(&[("CHAP_N", user), ("CHAP_R", &answer)]);
+    if let Some(m) = mutual {
+        let encoded = if m.base64 {
+            chap::encode_base64(m.challenge)
+        } else {
+            chap::encode_hex(m.challenge)
+        };
+        text.push(("CHAP_I".into(), m.identifier.to_string()));
+        text.push(("CHAP_C".into(), encoded));
+    }
+    let (r3, _) = exchange(
+        stream,
+        &LoginRequest {
+            isid,
+            tsih: 0,
+            cid: 0,
+            itt: LOGIN_ITT,
+            cmd_sn: LOGIN_CMD_SN,
+            exp_stat_sn,
+            current: Stage::Security,
+            next: Stage::Operational,
+            transit: true,
+            text,
+        },
+    )?;
+    exp_stat_sn = r3.stat_sn.wrapping_add(1);
+    if let Some(m) = mutual {
+        target_name = Some(check_mutual(algorithm, secret, &m, &r3.text)?);
+    }
+    if !r3.transit {
+        return Err("target did not accept CHAP and stay in the security stage".into());
+    }
+    Ok(ChapDone {
+        exp_stat_sn,
+        algorithm,
+        challenge,
+        target_name,
+    })
+}
+
 /// Checks the target's half of mutual CHAP in the response to spit's challenge (RFC 7143 12.1.3):
 /// CHAP_N must be there, and CHAP_R must be H(identifier || target secret || challenge) under the
 /// algorithm the target chose. A response that equals what spit's own secret gives is a failure too
@@ -644,9 +744,13 @@ impl ConnectFailure {
     /// with it, as iSCSI initiators such as iscsiadm print the connect error.
     pub(super) fn hint(self) -> &'static str {
         match self {
-            Self::PortNotOpen => "the host sent a reset: nothing is listening on that port",
+            Self::PortNotOpen => {
+                "the host sent a reset: nothing is listening on that port, or a firewall or the \
+                 target's allowed initiator addresses refuse this host"
+            }
             Self::PortNotResponding => {
-                "no answer before the timeout: the host is down or the packets are dropped"
+                "no answer before the timeout: the host is down, or the packets are dropped (a \
+                 firewall, or the target's allowed initiator addresses)"
             }
             Self::HostUnreachable => {
                 "no route from this machine, or an ICMP unreachable from a host or firewall on the path"
@@ -665,9 +769,26 @@ impl ConnectFailure {
 fn describe_failure(address: &str, failures: &[(std::net::SocketAddr, std::io::Error)]) -> String {
     let parts: Vec<String> = failures
         .iter()
-        .map(|(a, e)| format!("{a}: {e} ({})", ConnectFailure::of(e).hint()))
+        .map(|(a, e)| {
+            let from =
+                source_address(*a).map_or(String::new(), |ip| format!("; spit connects from {ip}"));
+            format!("{a}: {e} ({}{from})", ConnectFailure::of(e).hint())
+        })
         .collect();
     format!("cannot make connection to {address}: {}", parts.join("; "))
+}
+
+/// The address this host sends from to reach `to`, from the routing table (a UDP socket is connected, which
+/// sends nothing).
+fn source_address(to: std::net::SocketAddr) -> Option<std::net::IpAddr> {
+    let any: std::net::SocketAddr = if to.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let socket = std::net::UdpSocket::bind(any).ok()?;
+    socket.connect(to).ok()?;
+    socket.local_addr().ok().map(|a| a.ip())
 }
 
 /// Opens the TCP connection to a portal, with the session timeouts set.

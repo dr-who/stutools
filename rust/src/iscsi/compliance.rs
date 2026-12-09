@@ -37,9 +37,9 @@ pub fn cases(
     devices: &mut Vec<Device>,
 ) -> Result<()> {
     let initiator = config.iscsi_initiator.as_deref().unwrap_or_default();
-    let paths = targets(&config.iscsi, initiator)?;
     let secret = credentials::chap_from_config(config)?;
     let chap_good = secret.as_ref().map(|(u, s)| (u.as_str(), s.as_slice()));
+    let paths = targets(&config.iscsi, initiator, chap_good)?;
     let wrong = b"not-the-secret".to_vec();
     let chap_bad = config.chap_user.as_deref().map(|u| (u, wrong.as_slice()));
     let reachable = login_cases::run(&paths, initiator, chap_good, chap_bad, cases, untested);
@@ -134,14 +134,14 @@ pub fn cases(
 
 /// The targets to test: each HOST/IQN as given, and every target a HOST alone reports, at each of its
 /// addresses.
-fn targets(entries: &[String], initiator: &str) -> Result<Vec<Path>> {
+fn targets(entries: &[String], initiator: &str, chap: Option<(&str, &[u8])>) -> Result<Vec<Path>> {
     let mut out = Vec::new();
     for entry in entries {
         if entry.contains('/') {
             out.push(path::parse_path(entry)?);
             continue;
         }
-        for t in send_targets::discover_targets(entry, initiator)? {
+        for t in send_targets::discover_targets(entry, initiator, chap)? {
             for address in t.addresses {
                 out.push(Path {
                     portal: address,

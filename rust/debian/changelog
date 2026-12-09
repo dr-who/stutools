@@ -1,3 +1,11 @@
+stutools (3.0.2-1) unstable; urgency=medium
+
+  * The listing puts ID and serial last, and fails when different LUNs report one ID.
+  * CHAP for discovery; CHAP offers SHA3-256, SHA-256, SHA-1, then MD5.
+  * Refusals say why: CHAP needed or refused, initiator or address not admitted.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 17:00:00 +1300
+
 stutools (3.0.1-1) unstable; urgency=medium
 
   * One LUN through 1 to N portals: --target, --portal, --lun, --nsid, --policy.

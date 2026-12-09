@@ -482,7 +482,7 @@ impl Run<'_> {
 /// other portal has only the one.
 fn target_portals(path: &Path, initiator: &str) -> Vec<String> {
     let mut out = vec![path.portal.clone()];
-    if let Ok(found) = super::send_targets::discover_targets(&path.portal, initiator) {
+    if let Ok(found) = super::send_targets::discover_targets(&path.portal, initiator, None) {
         for t in found.iter().filter(|t| t.target == path.target) {
             for address in &t.addresses {
                 if !out.iter().any(|o| super::portal::same(o, address)) {

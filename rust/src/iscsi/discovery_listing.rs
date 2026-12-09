@@ -22,8 +22,9 @@ pub fn discover(config: &Config) -> Result<()> {
     let mut rows = vec![DISCOVERY_COLUMNS.map(String::from).to_vec()];
     let mut first = None;
     let mut tally = Tally::default();
+    let mut seen: Vec<Seen> = Vec::new();
     for host in &config.iscsi {
-        let targets = super::send_targets::discover_targets(host, initiator)?;
+        let targets = super::send_targets::discover_targets(host, initiator, chap)?;
         if targets.is_empty() {
             tally.empty_portals.push(host.clone());
         }
@@ -59,6 +60,23 @@ pub fn discover(config: &Config) -> Result<()> {
                                     if !tally.luns.contains(&(target.target.clone(), lun)) {
                                         tally.luns.push((target.target.clone(), lun));
                                     }
+                                    let row = rows.len();
+                                    match seen
+                                        .iter_mut()
+                                        .find(|s| s.target == target.target && s.lun == lun)
+                                    {
+                                        Some(s) => s.rows.push(row),
+                                        None => seen.push(Seen {
+                                            target: target.target.clone(),
+                                            lun,
+                                            id: lun_id(&c),
+                                            serial: c.serial.clone(),
+                                            bytes: (u128::from(c.last_lba) + 1)
+                                                * u128::from(c.block_len),
+                                            block: c.block_len,
+                                            rows: vec![row],
+                                        }),
+                                    }
                                     rows.push(discovery_row(
                                         &Path {
                                             lun,
@@ -75,6 +93,16 @@ pub fn discover(config: &Config) -> Result<()> {
                         tally.refused += 1;
                         rows.push(blank("-", refusal(&e)));
                     }
+                }
+            }
+        }
+    }
+    let duplicates = duplicate_ids(&seen);
+    for group in &duplicates {
+        for &k in group {
+            for &row in &seen[k].rows {
+                if let Some(note) = rows[row].last_mut() {
+                    *note = "DUPLICATE ID".into();
                 }
             }
         }
@@ -97,6 +125,23 @@ pub fn discover(config: &Config) -> Result<()> {
         println!(
             "# run a workload: spit --target {target} --portal {portal}{lun} -c rs0k4q32j4 -t 5"
         );
+    }
+    if !duplicates.is_empty() {
+        let each: Vec<String> = duplicates
+            .iter()
+            .map(|g| {
+                let luns: Vec<String> = g
+                    .iter()
+                    .map(|&k| format!("{} LUN {}", seen[k].target, seen[k].lun))
+                    .collect();
+                format!("{} is reported by {}", seen[g[0]].id, luns.join(", "))
+            })
+            .collect();
+        return Err(format!(
+            "different LUNs report the same ID (VPD 0x83): {}. A host's multipath would take them for one \
+             device and mix their data",
+            each.join("; ")
+        ));
     }
     Ok(())
 }
@@ -147,10 +192,57 @@ impl Tally {
     }
 }
 
+/// The columns: the short ones first, so they line up, then the ID and serial, whose lengths vary.
 pub(super) const DISCOVERY_COLUMNS: [&str; 14] = [
-    "TARGET", "ADDRESS", "LUN", "SIZE", "BLOCK", "VENDOR", "MODEL", "REV", "SERIAL", "ID", "ALUA",
-    "AUTH", "DIGEST", "NOTE",
+    "TARGET", "ADDRESS", "LUN", "SIZE", "BLOCK", "VENDOR", "MODEL", "REV", "ALUA", "AUTH",
+    "DIGEST", "ID", "SERIAL", "NOTE",
 ];
+
+/// One LUN of one target as the listing saw it, for the check that different LUNs report different IDs.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    target: String,
+    lun: u16,
+    id: String,
+    serial: String,
+    bytes: u128,
+    block: u32,
+    /// The table rows (one per address) that show it.
+    rows: Vec<usize>,
+}
+
+/// The groups of LUNs that report one ID but are not one LUN: two LUN numbers of one target, or two targets
+/// whose LUNs differ in size, block size or serial. One volume exported under two target names, the same in
+/// all of these, is one LUN. A host's multipath takes LUNs with one ID for one device and mixes their data.
+fn duplicate_ids(seen: &[Seen]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in 0..seen.len() {
+        for j in i + 1..seen.len() {
+            let (a, b) = (&seen[i], &seen[j]);
+            if a.id == "-" || a.id != b.id {
+                continue;
+            }
+            let different = a.target == b.target
+                || a.bytes != b.bytes
+                || a.block != b.block
+                || a.serial != b.serial;
+            if !different {
+                continue;
+            }
+            match groups.iter_mut().find(|g| seen[g[0]].id == a.id) {
+                Some(g) => {
+                    for k in [i, j] {
+                        if !g.contains(&k) {
+                            g.push(k);
+                        }
+                    }
+                }
+                None => groups.push(vec![i, j]),
+            }
+        }
+    }
+    groups
+}
 
 /// The LUN's identifier for the table: its NAA name, else EUI-64, else SCSI name, else T10 vendor ID.
 fn lun_id(c: &Collected) -> String {
@@ -183,8 +275,6 @@ pub(super) fn discovery_row(path: &Path, c: &Collected) -> Vec<String> {
         c.inquiry.vendor.clone(),
         c.inquiry.product.clone(),
         c.inquiry.revision.clone(),
-        c.serial.clone(),
-        lun_id(c),
         alua,
         if c.login.chap_algorithm.is_some() {
             "CHAP"
@@ -198,6 +288,8 @@ pub(super) fn discovery_row(path: &Path, c: &Collected) -> Vec<String> {
             "none"
         }
         .into(),
+        lun_id(c),
+        c.serial.clone(),
         String::new(),
     ]
 }
@@ -207,7 +299,9 @@ pub(super) fn refusal(error: &str) -> String {
     if error.contains(super::credentials::CHAP_REFUSED) {
         "CHAP refused: check --chap-user and the secret file".into()
     } else if error.contains("authentication failure") {
-        "needs CHAP: --chap-user, --chap-secret-file".into()
+        "needs CHAP: --chap-user, secret in SPIT_CHAP_SECRET".into()
+    } else if error.contains("target not found") {
+        "not found, or not admitted from this name or address".into()
     } else if error.contains("authorization failure") {
         "refused: initiator not in the target's ACL".into()
     } else {
@@ -222,6 +316,52 @@ pub(super) fn refusal(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seen(target: &str, lun: u16, id: &str, bytes: u128, serial: &str) -> Seen {
+        Seen {
+            target: target.into(),
+            lun,
+            id: id.into(),
+            serial: serial.into(),
+            bytes,
+            block: 512,
+            rows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn different_luns_with_one_id_are_duplicates() {
+        // Five LUNs of one target, all with one ID: one group of five.
+        let five: Vec<Seen> = (0..5)
+            .map(|l| seen("t", l, "naa.1", 1 << 30 << l, &format!("s{l}")))
+            .collect();
+        assert_eq!(duplicate_ids(&five), vec![vec![0, 1, 2, 3, 4]]);
+        // Each LUN its own ID: none.
+        let fine: Vec<Seen> = (0..5)
+            .map(|l| seen("t", l, &format!("naa.{l}"), 1 << 30, "s"))
+            .collect();
+        assert!(duplicate_ids(&fine).is_empty());
+        // One volume under two target names: one LUN, not a duplicate.
+        let alias = [
+            seen("a", 0, "naa.1", 1 << 30, "s"),
+            seen("b", 0, "naa.1", 1 << 30, "s"),
+        ];
+        assert!(duplicate_ids(&alias).is_empty());
+        // Two targets, one ID, different sizes or serials: duplicates.
+        let sizes = [
+            seen("a", 0, "naa.1", 1 << 30, "s"),
+            seen("b", 0, "naa.1", 1 << 31, "s"),
+        ];
+        assert_eq!(duplicate_ids(&sizes), vec![vec![0, 1]]);
+        let serials = [
+            seen("a", 0, "naa.1", 1 << 30, "s1"),
+            seen("b", 0, "naa.1", 1 << 30, "s2"),
+        ];
+        assert_eq!(duplicate_ids(&serials), vec![vec![0, 1]]);
+        // No ID reported: nothing to compare.
+        let none = [seen("t", 0, "-", 1, "s"), seen("t", 1, "-", 1, "s")];
+        assert!(duplicate_ids(&none).is_empty());
+    }
 
     #[test]
     fn an_empty_listing_says_so_and_why() {

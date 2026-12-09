@@ -15,21 +15,64 @@ pub struct Discovered {
 
 /// Logs in to `portal` as a discovery session and asks it for its targets with `SendTargets=All`. A
 /// discovery session names no target and offers no digests. Targets that need CHAP to see are not listed.
-pub fn discover_targets(portal: &str, initiator: &str) -> Result<Vec<Discovered>> {
+pub fn discover_targets(
+    portal: &str,
+    initiator: &str,
+    chap: Option<(&str, &[u8])>,
+) -> Result<Vec<Discovered>> {
+    use super::credentials::{CHAP_REFUSED, CHECK_CHAP, NEEDS_CHAP};
+    match discover_with(portal, initiator, None) {
+        Err(e) if e.contains("authentication failure") => match chap {
+            None => Err(format!("{e}: discovery: {NEEDS_CHAP}")),
+            Some((user, _)) => discover_with(portal, initiator, chap).map_err(|e| {
+                if e.contains("authentication failure") {
+                    format!("{e}: discovery: {CHAP_REFUSED} {user}; {CHECK_CHAP}")
+                } else {
+                    e
+                }
+            }),
+        },
+        found => found,
+    }
+}
+
+/// One SendTargets discovery session, with CHAP first when `chap` is given.
+fn discover_with(
+    portal: &str,
+    initiator: &str,
+    chap: Option<(&str, &[u8])>,
+) -> Result<Vec<Discovered>> {
     let mut stream = connect_stream(portal)?;
+    let isid = random_isid();
+    let mut exp_stat_sn = 0;
+    let mut text = discovery_keys(initiator);
+    if let Some(credentials) = chap {
+        let done = super::login::chap_stage(
+            &mut stream,
+            isid,
+            initiator,
+            None,
+            credentials,
+            super::login::CHAP_OFFER,
+            None,
+        )?;
+        exp_stat_sn = done.exp_stat_sn;
+        // The name and session type went with the first request.
+        text.retain(|(k, _)| k != "InitiatorName" && k != "SessionType");
+    }
     let (response, raw) = exchange(
         &mut stream,
         &LoginRequest {
-            isid: random_isid(),
+            isid,
             tsih: 0,
             cid: 0,
             itt: LOGIN_ITT,
             cmd_sn: LOGIN_CMD_SN,
-            exp_stat_sn: 0,
+            exp_stat_sn,
             current: Stage::Operational,
             next: Stage::FullFeature,
             transit: true,
-            text: discovery_keys(initiator),
+            text,
         },
     )?;
     if !response.transit || response.next != Stage::FullFeature as u8 {

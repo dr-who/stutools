@@ -377,7 +377,8 @@ fn ctrl_c_in_command_mode_reports_partial_results() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    thread::sleep(Duration::from_millis(500));
+    // Long enough for the workers to have read something on a loaded machine (500 ms was not).
+    thread::sleep(Duration::from_millis(2000));
     interrupt(&child);
     let out = wait_for_exit(child, Duration::from_secs(30));
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();

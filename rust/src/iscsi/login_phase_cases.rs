@@ -593,7 +593,7 @@ fn discovery_cases(portal: &str, initiator: &str, cases: &mut Vec<Case>) {
         erl.as_deref() == Some("0"),
     );
     // SendTargets=All lists this portal (RFC 7143 Appendix C).
-    match send_targets::discover_targets(portal, initiator) {
+    match send_targets::discover_targets(portal, initiator, None) {
         Ok(found) => {
             let host = portal.split(':').next().unwrap_or(portal);
             let listed = found
