@@ -1,3 +1,13 @@
+stutools (3.0.8-1) unstable; urgency=medium
+
+  * j adds threads, not logins: a target's workers share its sessions.
+  * One session and ISID per path (,N for more), on a thread of its own.
+  * --login-per-thread: each worker logs in itself, as before.
+  * A dropped path logs in again once, not once per worker.
+  * iscsi/faults: the threads bench counts sessions and logins on istgt.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 21:00:00 +1300
+
 stutools (3.0.7-1) unstable; urgency=medium
 
   * A failed serial read is the path's failure, not a changed LUN.

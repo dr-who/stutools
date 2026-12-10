@@ -47,6 +47,7 @@ Other ways to name the paths (every --target at every --portal; one LUN):
   spit --target $T --portal 10.0.0.1:3261 --lun 1 -c rs0k64 -t 10
   spit --iscsi 10.0.0.1/$T/1 --iscsi 10.0.0.2:3261/$T/1 -c rs0k64 -t 10
   spit --iscsi 10.0.0.1/$T,4 -c rs0k4q32j4 -t 30     # 4 sessions on 1 portal
+  spit --iscsi 10.0.0.1/$T -c rs0k4j8 -t 30 --login-per-thread   # 8 logins
 
 Hold a reservation across a fault; probe it from a second initiator:
   spit --target $T --portal 10.0.0.1 --initiator-iqn $I:a --hold 1
@@ -150,7 +151,11 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself; one LUN per ru
   --iscsi HOST[:PORT]/IQN[/LUN][,N]
                   one exact path, opened as N sessions (each its own ISID
                   and one TCP connection); repeat for several paths; mixes
-                  with --target and --portal
+                  with --target and --portal. A target's workers (j) share
+                  its sessions: one per path unless N says more
+  --login-per-thread
+                  each worker logs in to every path itself, with its own
+                  ISIDs: j8 over 2 paths is 16 sessions
   --nvme HOST[:PORT]
                   list the subsystems a discovery controller reports; PORT
                   defaults to 4420, where Linux nvmet also answers

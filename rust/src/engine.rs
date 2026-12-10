@@ -41,6 +41,9 @@ struct Plan {
     /// Windows only: one file per queue slot.
     slots: Vec<File>,
     paths: Option<PathPlan>,
+    /// The worker's end of the target's sessions, shared by its workers; None when it logs in itself (one
+    /// worker, or `--login-per-thread`).
+    shared: Option<crate::paths::Client>,
     work: Workload,
     lo: u64,
     hi: u64,
@@ -379,7 +382,7 @@ pub fn run(c: Config) -> Result<Summary> {
     let checked = check_targets(&c, specs, &records)?;
     let budget = written_maps(&c, budget, &checked, &records)?;
     let table_capacity = table_capacity(&c, &budget, records.len())?;
-    let (plans, labels) = build_plans(&c, checked, &records, table_capacity)?;
+    let (plans, labels, hubs) = build_plans(&c, checked, &records, table_capacity)?;
     let position_bytes = plans
         .iter()
         .map(|p| p.position_capacity as u64 * std::mem::size_of::<Request>() as u64)
@@ -402,7 +405,9 @@ pub fn run(c: Config) -> Result<Summary> {
         }
     }
     let outcomes = execute_plans(plans, c.interval)?;
-    let (total, mut errors) = aggregate(outcomes, &labels)?;
+    let (mut total, mut errors) = aggregate(outcomes, &labels)?;
+    // The shared sessions' thread is held to the workers' rule: no allocation while the run goes.
+    total.allocations += hubs.into_iter().map(crate::paths::Hub::finish).sum::<u64>();
     // After an alarm the LUN is known to have changed or gone: checking again would only say it twice.
     let wrote = total.writes > 0;
     for plan in after.iter().filter(|_| !crate::paths::alarmed()) {
@@ -838,14 +843,46 @@ fn table_capacity(c: &Config, budget: &Budget, record_count: usize) -> Result<us
     Ok(table_capacity)
 }
 
-/// Opens each validated target, runs any preconditioning, and makes one plan per worker.
+/// The target's sessions, shared by its workers: one login per path (`TARGET,N` for more), run by a thread
+/// of their own. Held to the LUN and size the plan saw, as a worker's own login is.
+fn share_paths(
+    plan: &PathPlan,
+    seed: u64,
+    depths: &[usize],
+) -> Result<(crate::paths::Hub, Vec<crate::paths::Client>)> {
+    let opening = plan.clone();
+    let (hub, clients, geometry) = crate::paths::share(
+        move || {
+            let chap = opening.chap.as_ref().map(|c| c.chap());
+            open_paths(
+                &opening.paths,
+                IscsiFabric::new(&opening.initiator, chap).expecting(opening.lun.clone()),
+                NvmeFabric::new(crate::nvme::DEFAULT_HOSTNQN, opening.hostid),
+                opening.policy,
+                seed,
+            )
+        },
+        depths,
+    )
+    .map_err(raised)?;
+    let found = (geometry.capacity_bytes, geometry.block_len);
+    if found != plan.geometry {
+        return Err(resized("the run's login", found, plan.geometry));
+    }
+    Ok((hub, clients))
+}
+
+/// Opens each validated target, runs any preconditioning, and makes one plan per worker. A target over paths
+/// with more than one worker gets its sessions shared by them (`share_paths`), unless `--login-per-thread`.
+#[allow(clippy::type_complexity)]
 fn build_plans(
     c: &Config,
     checked: Vec<Checked>,
     records: &Arc<[Request]>,
     table_capacity: usize,
-) -> Result<(Vec<Plan>, Vec<PathBuf>)> {
+) -> Result<(Vec<Plan>, Vec<PathBuf>, Vec<crate::paths::Hub>)> {
     let max_loaded = records.iter().map(|r| r.len).max().unwrap_or(0);
+    let mut hubs = Vec::new();
     let mut plans = Vec::new();
     let mut labels = Vec::new();
     let iscsi_chap = credentials::chap_from_config(c)?;
@@ -881,6 +918,15 @@ fn build_plans(
             hostid,
             policy: c.path_policy,
         });
+        let mut clients = match &paths {
+            Some(plan) if target.jobs.len() > 1 && !c.login_per_thread => {
+                let depths: Vec<usize> = target.jobs.iter().map(|(w, _)| w.depth).collect();
+                let (hub, clients) = share_paths(plan, c.seed, &depths)?;
+                hubs.push(hub);
+                clients.into_iter()
+            }
+            _ => Vec::new().into_iter(),
+        };
         let file = match paths {
             Some(_) => None,
             None => {
@@ -910,6 +956,7 @@ fn build_plans(
                         .map_err(|e| e.to_string())?,
                 },
                 paths: paths.clone(),
+                shared: clients.next(),
                 work: w.clone(),
                 lo: start,
                 hi: end,
@@ -931,7 +978,7 @@ fn build_plans(
             });
         }
     }
-    Ok((plans, labels))
+    Ok((plans, labels, hubs))
 }
 
 /// Opens the target read-only or read/write, and sizes it to the range the run may touch.
@@ -973,6 +1020,7 @@ fn run_precondition(
         record_latency: c.latency_out.is_some(),
         file: Some(file.try_clone().map_err(|e| e.to_string())?),
         paths: None,
+        shared: None,
         slots: io::open_slots(path, write, c.backend, pre.depth).map_err(|e| e.to_string())?,
         work: pre.clone(),
         lo: start,
@@ -1665,7 +1713,7 @@ impl Outcome {
 impl Run {
     /// Builds the queue and position generator. This runs before the start gate, so a failure here
     /// tells the other workers to stop instead of waiting for them.
-    fn prepare(p: Plan) -> std::result::Result<Self, Failure> {
+    fn prepare(mut p: Plan) -> std::result::Result<Self, Failure> {
         let reusable = !p.work.alternate
             && !p.work.unique
             && p.work.block == p.work.max_block
@@ -1673,8 +1721,9 @@ impl Run {
             && p.work.read_probability == 0.
             && p.work.block.is_multiple_of(4096)
             && p.lo.is_multiple_of(4096);
-        let mut queue = match &p.paths {
-            Some(plan) => {
+        let mut queue = match (p.shared.take(), &p.paths) {
+            (Some(client), _) => Queue::over_shared(client, p.work.depth, p.max_len, p.timeout)?,
+            (None, Some(plan)) => {
                 let chap = plan.chap.as_ref().map(|c| c.chap());
                 let connection = open_paths(
                     &plan.paths,
@@ -1694,7 +1743,7 @@ impl Run {
                 }
                 Queue::over_connection(connection, p.work.depth, p.max_len, p.timeout)?
             }
-            None => Queue::new(
+            (None, None) => Queue::new(
                 p.file.ok_or_else(|| {
                     Failure::from(std::io::Error::other("file target without a file"))
                 })?,

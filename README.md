@@ -132,6 +132,7 @@ spit --target $T,iqn.2026-10.com.example:alias --portal 10.0.0.1,10.0.0.2
 spit --target $T --portal 10.0.0.1:3261 --lun 1 -c rs0k64 -t 10
 spit --iscsi 10.0.0.1/$T/1 --iscsi 10.0.0.2:3261/$T/1 -c rs0k64 -t 10
 spit --iscsi 10.0.0.1/$T,4 -c rs0k4q32j4 -t 30     # four sessions on one portal
+spit --iscsi 10.0.0.1/$T -c rs0k4j8 -t 30 --login-per-thread   # eight logins
 
 # CHAP, another initiator name, the first 20 commands.
 export SPIT_CHAP_SECRET='the-secret'
@@ -177,7 +178,9 @@ sh rust/iscsi/faults/run.sh     # spit against istgt with each fault injected
 fails the run on a wrong block. Ctrl-C ends the workload and the check still
 runs over what was written; a second Ctrl-C stops the check. The `v` workload
 token instead reads each write back as soon as it completes.
-`,N` after an `--iscsi` path opens N sessions on it, each with its own ISID.
+`,N` after an `--iscsi` path opens N sessions on it, each with its own ISID. A
+target's workers (`j`) share its sessions, one per path unless `,N` says more;
+`--login-per-thread` gives each worker sessions of its own.
 
 ### Testing a target against the standards
 

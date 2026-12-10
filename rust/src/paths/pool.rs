@@ -11,6 +11,7 @@ use std::{
 
 use super::{
     lanes::{Lanes, Policy},
+    shared::{Ask, Shared},
     stats::{PathStats, record_totals, take_dump},
 };
 use crate::Result;
@@ -324,21 +325,29 @@ pub struct Pool<F: Fabric> {
     slot_inflight: Vec<bool>,
     /// Commands in flight over time, for the progress line and the end-of-run report.
     stream_stats: crate::io::StreamStats,
-    /// Set for write-verify: a read-back may be sent while its write is still in flight.
-    race: bool,
-    /// Per slot: the request, when it was sent, and the path it went to. Reserved with the queue.
+    /// Per worker: set for write-verify, when a read-back may be sent while its write is still in flight.
+    race: Vec<bool>,
+    /// Per slot: the request, its buffer, when it was sent, and the path it went to. Reserved with the queue.
     slot_req: Vec<Request>,
+    slot_buf: Vec<*mut u8>,
     slot_started: Vec<Instant>,
     slot_path: Vec<usize>,
     slot_dumped: Vec<bool>,
+    /// Per slot, the worker whose request it holds; per worker, its slots. One worker unless the pool is
+    /// shared (`shared`).
+    owner_of: Vec<usize>,
+    owned: Vec<(usize, usize)>,
+    /// Per path: no later than its oldest command in flight was sent, None with nothing in flight. A bound,
+    /// so a wait never scans every slot: when it runs out, the slots are looked at for the real one.
+    path_oldest: Vec<Option<Instant>>,
     free: Vec<usize>,
     retry: Vec<usize>,
     /// The sockets of the busy paths, waited on together, and the path to look at first next time.
     watch: super::wait::Watch,
     next_wait: usize,
     in_flight: usize,
-    /// The path the last write used. A verify read avoids it.
-    last_write_path: Option<usize>,
+    /// Per worker: the path its last write used. Its verify reads avoid it.
+    last_write_path: Vec<Option<usize>>,
     /// Since when no path could take I/O, and why the last path went down or failed to reconnect.
     no_path_since: Option<Instant>,
     last_error: Option<String>,
@@ -472,21 +481,26 @@ impl<F: Fabric> Pool<F> {
             reconnecting: (0..paths.len()).map(|_| None).collect(),
             lanes,
             stream_stats: crate::io::StreamStats::new(),
-            race: false,
+            race: vec![false],
             slot_req: Vec::new(),
+            slot_buf: Vec::new(),
+            owner_of: Vec::new(),
+            owned: Vec::new(),
+            path_oldest: vec![None; paths.len()],
             slot_started: Vec::new(),
             slot_path: Vec::new(),
             slot_dumped: Vec::new(),
             free: Vec::new(),
             retry: Vec::new(),
-            watch: super::wait::Watch::with_capacity(paths.len()),
+            // A shared pool waits on its wake-up socket too.
+            watch: super::wait::Watch::with_capacity(paths.len() + 1),
             next_wait: 0,
             in_flight: 0,
             paths: paths.to_vec(),
             down_at,
             slot_inflight: Vec::new(),
             sessions,
-            last_write_path: None,
+            last_write_path: vec![None],
             no_path_since: None,
             last_error: errors.pop(),
             stats,
@@ -761,21 +775,38 @@ impl<F: Fabric> Pool<F> {
 
     /// Reserves the per-slot state for a queue of `depth` slots. Called once, before the timed loop.
     pub fn reserve(&mut self, depth: usize) {
+        self.reserve_for(&[depth]);
+    }
+
+    /// Reserves the per-slot state for workers of the queue depths given, which share the pool: each
+    /// worker's slots follow the one before's.
+    pub fn reserve_for(&mut self, depths: &[usize]) {
+        let depth: usize = depths.iter().sum();
         self.slot_req = vec![Request::default(); depth];
+        self.slot_buf = vec![std::ptr::null_mut(); depth];
         self.slot_started = vec![Instant::now(); depth];
         self.slot_path = vec![0; depth];
         self.slot_dumped = vec![false; depth];
         self.slot_inflight = vec![false; depth];
+        self.owner_of = Vec::with_capacity(depth);
+        self.owned = Vec::with_capacity(depths.len());
+        for (worker, &n) in depths.iter().enumerate() {
+            self.owned
+                .push((self.owner_of.len(), self.owner_of.len() + n));
+            self.owner_of.extend(std::iter::repeat_n(worker, n));
+        }
+        self.race = vec![false; depths.len()];
+        self.last_write_path = vec![None; depths.len()];
         self.free = (0..depth).rev().collect();
         self.retry = Vec::with_capacity(depth);
     }
 
     /// The path for the next request: the policy's choice if it has room, otherwise the next one that
-    /// does. A verify read avoids the path that last wrote.
-    fn path_with_room(&self, verify_read: bool) -> Option<usize> {
+    /// does. A verify read avoids the path its worker last wrote through.
+    fn path_with_room(&self, verify_read: bool, owner: usize) -> Option<usize> {
         let first = if verify_read {
             self.lanes
-                .pick_available_avoiding(self.last_write_path.unwrap_or(usize::MAX))
+                .pick_available_avoiding(self.last_write_path[owner].unwrap_or(usize::MAX))
         } else {
             self.lanes.pick_available()
         }?;
@@ -819,6 +850,7 @@ impl<F: Fabric> Pool<F> {
 
     fn take_down(&mut self, path: usize) {
         self.sessions[path] = None;
+        self.path_oldest[path] = None;
         self.down_at[path] = Some(Instant::now());
         self.stats[path].disconnects += 1;
         self.lanes.mark_unavailable(path);
@@ -834,31 +866,40 @@ impl<F: Fabric> Pool<F> {
 
     /// How long the pool may wait on path `p`: the time left before the oldest command on `p` has waited
     /// `FAILOVER_AFTER`, when another path could take it over, or `COMMAND_TIMEOUT` when none could.
-    fn failover_wait(&self, p: usize) -> Duration {
+    fn failover_wait(&mut self, p: usize) -> Duration {
         let limit = if self.lanes.usable_count() < 2 {
             COMMAND_TIMEOUT
         } else {
             FAILOVER_AFTER
         };
+        let left = |started: Instant| {
+            limit
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_millis(1))
+        };
+        // The bound's time left, while there is some: it is no more than the oldest command's.
+        if let Some(bound) = self.path_oldest[p]
+            && left(bound) > Duration::from_millis(1)
+        {
+            return left(bound);
+        }
         let oldest = (0..self.slot_inflight.len())
             .filter(|&s| self.slot_inflight[s] && self.slot_path[s] == p)
             .map(|s| self.slot_started[s])
             .min();
-        match oldest {
-            Some(started) => limit
-                .saturating_sub(started.elapsed())
-                .max(Duration::from_millis(1)),
-            None => limit,
-        }
+        self.path_oldest[p] = oldest;
+        oldest.map_or(limit, left)
     }
 
     /// Waits for the next reply on any path with commands in flight, and reads it: the path, and what it said
     /// (Some when a command finished; an error takes the path down). None when the wait ended with nothing to
     /// read. All the busy paths are waited on together: waiting on one alone stalls the others (see
     /// `paths::wait`). A transport that cannot be waited on that way is waited on alone, the first busy one.
+    /// With `bell`, a shared pool that could send more also wakes for a worker's request (None then).
     #[allow(clippy::type_complexity)]
     fn next_reply(
         &mut self,
+        bell: Option<&Shared>,
     ) -> std::result::Result<Option<(usize, Result<Option<Done>>)>, Failure> {
         let Some(first) = (0..self.sessions.len())
             .find(|&i| self.sessions[i].as_ref().is_some_and(|s| s.inflight() > 0))
@@ -872,10 +913,14 @@ impl<F: Fabric> Pool<F> {
         let mut together = super::wait::SUPPORTED;
         self.watch.clear();
         for p in 0..self.sessions.len() {
-            let Some(session) = self.sessions[p].as_ref().filter(|s| s.inflight() > 0) else {
-                continue;
+            let socket = match self.sessions[p].as_ref() {
+                Some(session) if session.inflight() > 0 => session.socket(),
+                Some(_) => {
+                    self.path_oldest[p] = None;
+                    continue;
+                }
+                None => continue,
             };
-            let socket = session.socket();
             let wait = self.failover_wait(p);
             if wait < soonest.1 {
                 soonest = (p, wait);
@@ -898,12 +943,29 @@ impl<F: Fabric> Pool<F> {
         let pending = self.rechecking.is_some()
             || self.reconnecting.iter().any(Option::is_some)
             || self.down_at.iter().any(Option::is_some);
-        let wait = if pending {
+        let mut wait = if pending {
             soonest.1.min(PENDING_WAKE)
         } else {
             soonest.1
         };
-        match self.watch.wait(wait, self.next_wait) {
+        // A worker's request that came meanwhile is sent first: the sockets are only looked at.
+        let bell = bell.and_then(|bell| {
+            if !bell.sleep() {
+                wait = Duration::ZERO;
+                return None;
+            }
+            let socket = bell.socket();
+            if let Some(socket) = socket {
+                self.watch.add(BELL, socket);
+            }
+            Some(bell)
+        });
+        let waited = self.watch.wait(wait, self.next_wait);
+        if let Some(bell) = bell {
+            bell.woke();
+        }
+        match waited {
+            Ok(Some(BELL)) => Ok(None),
             Ok(Some(p)) => {
                 self.next_wait = p + 1;
                 let polled = self.sessions[p]
@@ -936,19 +998,21 @@ impl<F: Fabric> Pool<F> {
         }
     }
 
-    /// Whether `req` overlaps a request still in flight, where at least one of the two writes.
-    fn overlaps_in_flight(&self, req: Request) -> bool {
-        self.slot_inflight
+    /// Whether `req` overlaps a request of its worker still in flight, where at least one of the two writes.
+    /// Workers sharing the pool are not held apart, as they were not with a session each.
+    fn overlaps_in_flight(&self, req: Request, owner: usize) -> bool {
+        let (lo, hi) = self.owned[owner];
+        self.slot_inflight[lo..hi]
             .iter()
             .enumerate()
-            .any(|(slot, &inflight)| {
+            .any(|(at, &inflight)| {
                 if !inflight {
                     return false;
                 }
-                let other = self.slot_req[slot];
+                let other = self.slot_req[lo + at];
                 // Write-verify sends a read-back while its own write is in flight: that race is what it must
                 // catch. Only such a read-back is exempt, since a write waits for the read-back of its extent.
-                let own_read_back = self.race && req.verify && !req.write && other.write;
+                let own_read_back = self.race[owner] && req.verify && !req.write && other.write;
                 !own_read_back
                     && (other.write || req.write)
                     && other.offset < req.offset + req.len as u64
@@ -963,7 +1027,7 @@ impl<F: Fabric> Pool<F> {
 
     /// Lets a verify read-back run while its write is in flight (write-verify), or holds them apart.
     pub fn set_race(&mut self, on: bool) {
-        self.race = on;
+        self.race.fill(on);
     }
 
     fn any_down(&self) -> bool {
@@ -1097,8 +1161,10 @@ impl<F: Fabric> Pool<F> {
     }
 
     /// Runs requests with up to `depth` in flight across the paths. With `explicit`, each request names its
-    /// slot, which is also its buffer (execute). Otherwise slots are handed out from a free list and
+    /// slot, which is also its buffer (execute), or brings its slot and buffer (a shared pool, `bell`, whose
+    /// workers' requests come as `Offer::Asked`). Otherwise slots are handed out from a free list and
     /// `prepare` fills write buffers (stream).
+    #[allow(clippy::too_many_arguments)]
     fn drive<N, P, C>(
         &mut self,
         arena: Arena<'_>,
@@ -1106,6 +1172,7 @@ impl<F: Fabric> Pool<F> {
         mut next: N,
         mut prepare: P,
         mut complete: C,
+        bell: Option<&Shared>,
     ) -> std::result::Result<(), Failure>
     where
         N: FnMut() -> Offer,
@@ -1125,6 +1192,9 @@ impl<F: Fabric> Pool<F> {
             self.try_reconnect();
             crate::allocation::untracked(|| self.recheck_lun());
             self.stop_if_changed()?;
+            if let Some(bell) = bell {
+                bell.set_endpoints(self.lanes.usable_count());
+            }
             for path in 0..self.sessions.len() {
                 let mark = crate::allocation::count_now();
                 let failed = match self.sessions[path].as_mut() {
@@ -1147,7 +1217,15 @@ impl<F: Fabric> Pool<F> {
                         match next() {
                             Offer::Request(slot, req) => {
                                 self.slot_req[slot] = req;
+                                // SAFETY: slot `slot` is `stride` bytes into the arena.
+                                self.slot_buf[slot] = unsafe { base.add(slot * stride) };
                                 held = Some((slot, req));
+                            }
+                            Offer::Asked(ask) => {
+                                self.slot_req[ask.slot] = ask.req;
+                                self.slot_buf[ask.slot] = ask.buf.0;
+                                self.race[self.owner_of[ask.slot]] = ask.race;
+                                held = Some((ask.slot, ask.req));
                             }
                             Offer::Wait => break,
                             Offer::Done => exhausted = true,
@@ -1160,17 +1238,21 @@ impl<F: Fabric> Pool<F> {
                             Offer::Request(_, req) => {
                                 let slot = self.free.pop().unwrap_or(0);
                                 self.slot_req[slot] = req;
+                                // SAFETY: slot `slot` is `stride` bytes into the arena.
+                                self.slot_buf[slot] = unsafe { base.add(slot * stride) };
                                 if req.write {
                                     // SAFETY: slot `slot` is `stride` bytes into the arena and req.len <= stride.
                                     let buf = unsafe {
-                                        std::slice::from_raw_parts_mut(
-                                            base.add(slot * stride),
-                                            req.len,
-                                        )
+                                        std::slice::from_raw_parts_mut(self.slot_buf[slot], req.len)
                                     };
                                     prepare(req, buf);
                                 }
                                 held = Some((slot, req));
+                            }
+                            Offer::Asked(_) => {
+                                return Err(Failure::from(io::Error::other(
+                                    "a shared pool's request in a worker's own pool",
+                                )));
                             }
                             Offer::Wait => break,
                             Offer::Done => exhausted = true,
@@ -1192,11 +1274,12 @@ impl<F: Fabric> Pool<F> {
                 let io = io_of(req, block).map_err(|e| Failure::from(io::Error::other(e)))?;
                 // Commands on different queues have no mutual order, so a request that overlaps one still in
                 // flight (with either side a write) waits for it to complete.
-                if self.overlaps_in_flight(req) {
+                let owner = self.owner_of[slot];
+                if self.overlaps_in_flight(req, owner) {
                     break;
                 }
                 let verify_read = req.verify && !req.write;
-                let Some(path) = self.path_with_room(verify_read) else {
+                let Some(path) = self.path_with_room(verify_read, owner) else {
                     if self.any_down() {
                         // The paths that are up are full: finish their commands, and a down path
                         // reconnects meanwhile.
@@ -1249,8 +1332,7 @@ impl<F: Fabric> Pool<F> {
                         .check(io)
                         .map_err(|e| Failure::from(io::Error::other(e)))?;
                 }
-                // SAFETY: the queue's arena holds `depth` slots of `stride` bytes; `slot` is one of them.
-                let buf = unsafe { base.add(slot * stride) };
+                let buf = self.slot_buf[slot];
                 // SAFETY: the buffer stays valid and untouched until `poll` returns this slot's tag.
                 let mark = crate::allocation::count_now();
                 let sent = match self.sessions[path].as_mut() {
@@ -1280,6 +1362,7 @@ impl<F: Fabric> Pool<F> {
                 let now = Instant::now();
                 self.slot_started[slot] = now;
                 self.slot_path[slot] = path;
+                self.path_oldest[path].get_or_insert(now);
                 self.in_flight += 1;
                 self.no_path_since = None;
                 self.stream_stats.change(now, true);
@@ -1297,11 +1380,16 @@ impl<F: Fabric> Pool<F> {
                         "no path has room for a request",
                     )));
                 }
+                if let Some(bell) = bell {
+                    self.idle(bell);
+                }
                 continue;
             }
-            // Wait for the next reply on any path with commands in flight.
+            // Wait for the next reply on any path with commands in flight; a shared pool that could send more
+            // wakes for its workers' requests too.
             let mark = crate::allocation::count_now();
-            let Some((p, polled)) = self.next_reply()? else {
+            let ready = bell.filter(|_| held.is_none() && !exhausted);
+            let Some((p, polled)) = self.next_reply(ready)? else {
                 continue;
             };
             let done = match polled {
@@ -1338,7 +1426,7 @@ impl<F: Fabric> Pool<F> {
                 self.lanes.record(p, nanos);
                 self.stats[p].record(req.write, req.len as u64, nanos);
                 if req.write {
-                    self.last_write_path = Some(p);
+                    self.last_write_path[self.owner_of[slot]] = Some(p);
                 }
                 complete(slot, req);
                 if !explicit {
@@ -1413,12 +1501,74 @@ impl<F: Fabric> Pool<F> {
     }
 }
 
-/// What the drive loop's source offers: a request for a slot, a wait for a completion, or the end.
+impl<F: Fabric> Pool<F> {
+    /// Runs the requests of the workers sharing this pool (`paths::shared`) until every one has finished.
+    pub(super) fn serve(&mut self, shared: &Shared) -> std::result::Result<(), Failure> {
+        // Made before the run, as the slots are: the loop below allocates nothing.
+        let mut batch: Vec<Ask> =
+            crate::allocation::untracked(|| Vec::with_capacity(self.slot_req.len()));
+        let mut at = 0;
+        self.drive(
+            Arena {
+                base: std::ptr::null_mut(),
+                stride: 0,
+                observer: None,
+            },
+            true,
+            || {
+                if at == batch.len() {
+                    batch.clear();
+                    at = 0;
+                    let done = shared.take(&mut batch);
+                    if batch.is_empty() {
+                        return if done { Offer::Done } else { Offer::Wait };
+                    }
+                }
+                at += 1;
+                Offer::Asked(batch[at - 1])
+            },
+            |_, _| {},
+            |slot, req| shared.reply(slot, req),
+            Some(shared),
+        )
+    }
+
+    /// A shared pool with nothing in flight waits for a worker's request, or `IDLE_WAKE`, so a reconnect and
+    /// the LUN's check still run on time.
+    fn idle(&mut self, bell: &Shared) {
+        if !bell.sleep() {
+            return;
+        }
+        let pending = self.rechecking.is_some()
+            || self.reconnecting.iter().any(Option::is_some)
+            || self.down_at.iter().any(Option::is_some);
+        let wait = if pending { PENDING_WAKE } else { IDLE_WAKE };
+        self.watch.clear();
+        let waited = bell.socket().map(|socket| {
+            self.watch.add(BELL, socket);
+            self.watch.wait(wait, 0)
+        });
+        if !matches!(waited, Some(Ok(_))) {
+            std::thread::sleep(RECONNECT_POLL);
+        }
+        bell.woke();
+    }
+}
+
+/// What the drive loop's source offers: a request for a slot, a shared pool's worker's request, a wait for a
+/// completion, or the end.
 enum Offer {
     Request(usize, Request),
+    Asked(Ask),
     Wait,
     Done,
 }
+
+/// The pool's wait-key for the wake-up socket of a shared pool.
+const BELL: usize = usize::MAX;
+/// How long a shared pool with nothing in flight waits for a worker's request before it looks at its paths
+/// again (a reconnect, the LUN's check).
+const IDLE_WAKE: Duration = Duration::from_secs(1);
 
 /// The request in blocks of the namespace.
 fn io_of(req: Request, block: u64) -> Result<Io> {
@@ -1482,6 +1632,7 @@ impl<F: Fabric> AsyncIo for Pool<F> {
             },
             prepare,
             complete,
+            None,
         )
     }
 
@@ -1509,6 +1660,7 @@ impl<F: Fabric> AsyncIo for Pool<F> {
             },
             |_, _| {},
             complete,
+            None,
         )
     }
 }
@@ -1602,7 +1754,7 @@ mod tests {
             Ok((
                 Disk {
                     data,
-                    done: VecDeque::new(),
+                    done: VecDeque::with_capacity(4096),
                     bad: None,
                     broken: false,
                     flushed: Ok(Flushed::Stored),
@@ -1734,6 +1886,132 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(pool.open_count(), 1);
+    }
+
+    /// Streams `count` one-block reads through a shared pool's client, each of block `start + i`, and checks
+    /// each comes back to its own slot with that block's data (byte = block number).
+    fn read_through(
+        mut client: super::super::Client,
+        depth: usize,
+        start: u64,
+        count: u64,
+    ) -> std::result::Result<u64, String> {
+        let mut arena = vec![0u8; depth * 512];
+        let base = arena.as_mut_ptr();
+        let mut requests = vec![Request::default(); depth];
+        let mut errors = 0;
+        let ctx = StreamCtx {
+            fd: -1,
+            ptr: base,
+            stride: 512,
+            requests: &mut requests,
+            timeout: Duration::from_secs(5),
+            error_limit: 0,
+            errors: &mut errors,
+            submit_batch: depth,
+            observer: None,
+        };
+        let (mut sent, mut right) = (0u64, 0u64);
+        client
+            .stream(
+                ctx,
+                || {
+                    if sent == count {
+                        return Next::Done;
+                    }
+                    sent += 1;
+                    Next::Request(Request {
+                        offset: ((start + sent) % 2048) * 512,
+                        len: 512,
+                        ..Request::default()
+                    })
+                },
+                |_, _| {},
+                |slot, req| {
+                    // SAFETY: the slot's 512 bytes, back from the pool.
+                    let got = unsafe { std::slice::from_raw_parts(base.add(slot * 512), 512) };
+                    let want = (req.offset / 512) as u8;
+                    if got.iter().all(|&b| b == want) {
+                        right += 1;
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        drop(client);
+        drop(arena);
+        Ok(right)
+    }
+
+    fn by_block() -> Vec<u8> {
+        (0..1u32 << 20).map(|i| (i / 512) as u8).collect()
+    }
+
+    #[test]
+    fn workers_sharing_a_pool_each_get_their_own_requests_back() {
+        let depths = [4, 8, 2, 16];
+        let (hub, clients, geometry) = super::super::share(
+            || {
+                let lun = by_block();
+                Pool::open(
+                    Disks(vec![lun.clone(), lun]),
+                    &[0, 1],
+                    Policy::RoundRobin,
+                    1,
+                )
+            },
+            &depths,
+        )
+        .unwrap();
+        assert_eq!(geometry.capacity_bytes, 1 << 20);
+        let workers: Vec<_> = clients
+            .into_iter()
+            .zip(depths)
+            .enumerate()
+            .map(|(w, (client, depth))| {
+                std::thread::spawn(move || read_through(client, depth, w as u64 * 300, 500))
+            })
+            .collect();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), Ok(500));
+        }
+        assert_eq!(hub.finish(), 0);
+    }
+
+    #[test]
+    fn a_shared_pool_that_fails_tells_every_worker() {
+        let (hub, clients, _) = super::super::share(
+            || {
+                let lun = by_block();
+                let mut pool = Pool::open(Disks(vec![lun]), &[0], Policy::RoundRobin, 1)?;
+                // A block that answers CHECK CONDITION: the run's error.
+                pool.sessions[0].as_mut().unwrap().bad = Some(1000);
+                Ok(pool)
+            },
+            &[4, 4, 4],
+        )
+        .unwrap();
+        let workers: Vec<_> = clients
+            .into_iter()
+            .enumerate()
+            .map(|(w, client)| {
+                // Only the first reads the bad block; all of them hear of it.
+                std::thread::spawn(move || read_through(client, 4, w as u64 * 4000, 2000))
+            })
+            .collect();
+        let ended: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert!(ended.iter().any(Result::is_err), "{ended:?}");
+        hub.finish();
+    }
+
+    #[test]
+    fn a_shared_pool_that_cannot_open_says_why() {
+        let e = super::super::share(
+            || Pool::open(Disks(vec![Vec::new()]), &[0], Policy::RoundRobin, 1),
+            &[4, 4],
+        )
+        .err()
+        .unwrap();
+        assert!(e.contains("connection refused"), "{e}");
     }
 
     #[test]

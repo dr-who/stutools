@@ -12,7 +12,7 @@ docker run --rm -v "$R":/src -v spit-cargo-registry:/usr/local/cargo/registry -v
   apt-get install -y -qq libaio-dev >/dev/null 2>&1 && cargo build --release --locked -q &&
   cp /t/release/spit /src/iscsi/faults/spit'
 mkdir -p "$D/out"
-for f in ${*:-reconnect nopath dm net proxy ids}; do
+for f in ${*:-reconnect nopath dm net proxy ids threads}; do
   docker run --rm --privileged -v "$D":/bench spit-bench-istgt sh /bench/faults-$f.sh > "$D/out/faults-$f.txt" 2>&1 &
 done
 wait

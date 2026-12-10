@@ -36,6 +36,13 @@ impl Drop for Arena {
         }
     }
 }
+/// The pool a path workload's queue runs over: its own (one worker, or `--login-per-thread`), or the
+/// target's, shared by its workers.
+enum Connection {
+    Own(Box<crate::paths::MultiPool>),
+    Shared(crate::paths::Client),
+}
+
 pub struct Queue {
     native: Option<Native>,
     arena: Option<Arena>,
@@ -44,7 +51,7 @@ pub struct Queue {
     /// The file the native backend submits to; None for an iSCSI connection.
     file: Option<File>,
     /// Set for a path workload: the queue's requests run through the pool instead.
-    connection: Option<crate::paths::MultiPool>,
+    connection: Option<Connection>,
     pub observer: Option<(std::sync::Arc<crate::progress::State>, usize)>,
     timeout: Duration,
     submit_batch: usize,
@@ -93,6 +100,31 @@ impl Queue {
         max_len: usize,
         timeout: f64,
     ) -> io::Result<Self> {
+        connection.reserve(depth);
+        Self::over(
+            Connection::Own(Box::new(connection)),
+            depth,
+            max_len,
+            timeout,
+        )
+    }
+
+    /// A queue whose requests run over the target's pool, shared with the other workers.
+    pub fn over_shared(
+        client: crate::paths::Client,
+        depth: usize,
+        max_len: usize,
+        timeout: f64,
+    ) -> io::Result<Self> {
+        Self::over(Connection::Shared(client), depth, max_len, timeout)
+    }
+
+    fn over(
+        connection: Connection,
+        depth: usize,
+        max_len: usize,
+        timeout: f64,
+    ) -> io::Result<Self> {
         let stride = max_len
             .checked_add(4095)
             .ok_or(io::ErrorKind::InvalidInput)?
@@ -102,7 +134,6 @@ impl Queue {
                 .checked_mul(depth)
                 .ok_or(io::ErrorKind::InvalidInput)?,
         )?;
-        connection.reserve(depth);
         Ok(Self {
             native: None,
             arena: Some(arena),
@@ -122,13 +153,19 @@ impl Queue {
     }
     /// The number of endpoints the queue's requests run over: 1 for a file or a single connection.
     pub fn endpoints(&self) -> usize {
-        self.connection.as_ref().map_or(1, |c| c.endpoints())
+        match &self.connection {
+            Some(Connection::Own(pool)) => pool.endpoints(),
+            Some(Connection::Shared(client)) => client.endpoints(),
+            None => 1,
+        }
     }
 
     /// Lets write-verify read-backs run while their writes are in flight. Only a connection uses it.
     pub fn set_race(&mut self, on: bool) {
-        if let Some(connection) = self.connection.as_mut() {
-            connection.set_race(on);
+        match self.connection.as_mut() {
+            Some(Connection::Own(pool)) => pool.set_race(on),
+            Some(Connection::Shared(client)) => client.set_race(on),
+            None => {}
         }
     }
     pub fn stride(&self) -> usize {
@@ -192,7 +229,12 @@ impl Queue {
             observer,
         };
         match (self.connection.as_mut(), self.native.as_mut()) {
-            (Some(connection), _) => AsyncIo::stream(connection, ctx, next, prepare, complete),
+            (Some(Connection::Own(pool)), _) => {
+                AsyncIo::stream(pool.as_mut(), ctx, next, prepare, complete)
+            }
+            (Some(Connection::Shared(client)), _) => {
+                AsyncIo::stream(client, ctx, next, prepare, complete)
+            }
             (None, Some(native)) => AsyncIo::stream(native, ctx, next, prepare, complete),
             (None, None) => Err(Failure::from(io::Error::other("queue has no backend"))),
         }
@@ -227,13 +269,18 @@ impl Queue {
             observer,
         };
         match (self.connection.as_mut(), self.native.as_mut()) {
-            (Some(connection), _) => AsyncIo::execute(connection, ctx, complete),
+            (Some(Connection::Own(pool)), _) => AsyncIo::execute(pool.as_mut(), ctx, complete),
+            (Some(Connection::Shared(client)), _) => AsyncIo::execute(client, ctx, complete),
             (None, Some(native)) => AsyncIo::execute(native, ctx, complete),
             (None, None) => Err(Failure::from(io::Error::other("queue has no backend"))),
         }
     }
 
     pub fn close(&mut self) -> bool {
+        // A shared pool's worker waits for whatever it still has in flight, here, before its buffers go.
+        if let Some(Connection::Shared(client)) = self.connection.as_mut() {
+            client.close();
+        }
         if self.connection.is_some() {
             return true;
         }

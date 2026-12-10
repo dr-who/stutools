@@ -6,6 +6,7 @@
 pub mod any;
 pub mod lanes;
 pub mod pool;
+pub mod shared;
 pub mod stats;
 pub mod wait;
 
@@ -15,6 +16,7 @@ pub use pool::{
     DIFFERENT_LUN, Done, Fabric, Flushed, Geometry, Io, LUN_GONE, Pool, SENSE_CAPACITY, Transport,
     alarm, alarm_headline, alarmed,
 };
+pub use shared::{Client, Hub, share};
 pub use stats::{print_totals, set_dump};
 
 /// Expands `TARGET,N` into N copies of the target, one per connection. A target without a count is one

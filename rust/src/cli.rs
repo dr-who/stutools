@@ -83,6 +83,9 @@ pub struct Config {
     pub path_policy: crate::paths::Policy,
     /// `-d N`: print the first N commands sent to the iSCSI paths, with their verify bit.
     pub dump: u64,
+    /// `--login-per-thread`: each worker (`j`) logs in to every path itself, with its own ISIDs, instead of
+    /// the workers sharing the target's sessions.
+    pub login_per_thread: bool,
 }
 fn expand_options(args: Vec<String>) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(args.len());
@@ -294,6 +297,7 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
         scsi_levels: Vec::new(),
         path_policy: crate::paths::Policy::RoundRobin,
         dump: 0,
+        login_per_thread: false,
     };
     if args.is_empty() {
         help();
@@ -363,6 +367,10 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
             }
             "--hold-probe" => {
                 c.hold_probe = true;
+                continue;
+            }
+            "--login-per-thread" => {
+                c.login_per_thread = true;
                 continue;
             }
             "--verbose" => {

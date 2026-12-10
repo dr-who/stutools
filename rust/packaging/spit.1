@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 3.0.7" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.8" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -111,7 +111,9 @@ name is opened at every
 each
 .B \-\-iscsi
 adds one exact path, and N after a comma opens N sessions on it (each its
-own ISID and TCP connection):
+own ISID and TCP connection). A target's workers (j) share its sessions;
+.B \-\-login\-per\-thread
+gives each worker its own:
 .PP
 .nf
   spit \-\-target $T,iqn.2026\-10.com.example:alias \-\-portal 10.0.0.1,10.0.0.2
@@ -119,6 +121,7 @@ own ISID and TCP connection):
   spit \-\-target $T \-\-portal '[fd00::1]:3260' \-c rs0k4 \-t 10
   spit \-\-iscsi 10.0.0.1/$T/1 \-\-iscsi 10.0.0.2:3261/$T/1 \-c rs0k64 \-t 10
   spit \-\-iscsi 10.0.0.1/$T,4 \-c rs0k4q32j4 \-t 30
+  spit \-\-iscsi 10.0.0.1/$T \-c rs0k4j8 \-t 30 \-\-login\-per\-thread
 .fi
 .PP
 For several LUNs, run one spit per LUN.
@@ -338,6 +341,12 @@ test LUN only: a target whose name ends in :spit\-pr\-ram, LUN 0.
 Lab only. With \-\-compliance, run the persistent reservation (APTPL) and
 power\-loss cases on the designated test LUN, running the shell command CMD
 to restart the target, for example 'systemctl restart target'.
+.TP
+.B \-\-login\-per\-thread
+Each worker (j) logs in to every path itself, with its own ISIDs, as the
+workers of spit 3.0.7 and earlier did: j8 over two paths is 16 sessions, 16
+I_T nexuses to the target. By default a target's workers share its sessions,
+one per path (N with ,N), as one host's threads would.
 .TP
 .BI \-\-policy " rr|rrr|random|fastest"
 How a workload picks each request's path, among the paths in the best ALUA

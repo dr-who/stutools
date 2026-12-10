@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.7
+Version:        3.0.8
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,13 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.8-1
+- j adds threads, not logins: a target's workers share its sessions.
+- One session and ISID per path (,N for more), on a thread of its own.
+- --login-per-thread: each worker logs in itself, as before.
+- A dropped path logs in again once, not once per worker.
+- iscsi/faults: the threads bench counts sessions and logins on istgt.
+
 * Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.7-1
 - A failed serial read is the path's failure, not a changed LUN.
 - A missing target or LUN at a login again: 30 s grace, then the banner.
