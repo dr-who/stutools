@@ -180,7 +180,10 @@ runs over what was written; a second Ctrl-C stops the check. The `v` workload
 token instead reads each write back as soon as it completes.
 `,N` after an `--iscsi` path opens N sessions on it, each with its own ISID. A
 target's workers (`j`) share its sessions, one per path unless `,N` says more;
-`--login-per-thread` gives each worker sessions of its own.
+`--login-per-thread` gives each worker sessions of its own. Each session keeps
+its ISID for the run, at every login again and in the checks before and after;
+the 30 s side check logs in with an ISID of its own, so it never reinstates a
+live session.
 
 ### Testing a target against the standards
 

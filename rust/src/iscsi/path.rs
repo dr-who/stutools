@@ -6,12 +6,23 @@
 
 use crate::Result;
 
-/// One target path: the portal to connect to, the target name and the logical unit.
-#[derive(Debug, Clone, PartialEq)]
+/// One target path: the portal to connect to, the target name and the logical unit, and the ISID of the
+/// session on it.
+#[derive(Debug, Clone)]
 pub struct Path {
     pub portal: String,
     pub target: String,
     pub lun: u16,
+    /// The ISID every login of this path's session uses, the run through: the first, each login again, and
+    /// the checks before and after the run. None: a new one at each login (the listing, --compliance).
+    pub isid: Option<[u8; 6]>,
+}
+
+/// Paths are the same place whatever their sessions' ISIDs.
+impl PartialEq for Path {
+    fn eq(&self, other: &Self) -> bool {
+        self.portal == other.portal && self.target == other.target && self.lun == other.lun
+    }
 }
 
 impl Path {
@@ -22,6 +33,7 @@ impl Path {
             portal: String::new(),
             target: device.to_string(),
             lun: 0,
+            isid: None,
         }
     }
 
@@ -88,6 +100,7 @@ pub fn parse_path(text: &str) -> Result<Path> {
         portal: portal.to_string(),
         target,
         lun,
+        isid: None,
     })
 }
 

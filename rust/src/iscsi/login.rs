@@ -180,6 +180,23 @@ pub(super) fn with_port(portal: &str) -> String {
     super::portal::Portal::parse(portal).map_or_else(|_| portal.to_string(), |p| p.to_string())
 }
 
+/// The ISID of a run's session numbered `qualifier`: `base`'s type and random part, with the qualifier in
+/// its last two bytes (RFC 7143 11.12.5), as the ports of one host differ (Windows MPIO numbers its
+/// sessions so). The qualifier of a session's side login has its top bit set.
+pub fn qualified(base: [u8; 6], qualifier: u16) -> [u8; 6] {
+    let mut isid = base;
+    isid[4..].copy_from_slice(&qualifier.to_be_bytes());
+    isid
+}
+
+/// The qualifier of a run's session (`qualified`), and its side login's.
+pub fn qualifier(isid: [u8; 6]) -> u16 {
+    u16::from_be_bytes([isid[4], isid[5]])
+}
+
+/// The top bit of a qualifier, set for a session's side login: the sessions take the 32767 below it.
+pub const ASIDE: u16 = 0x8000;
+
 /// A random ISID in the RFC 7143 "random" format (T = 10b).
 pub fn random_isid() -> [u8; 6] {
     let nanos = SystemTime::now()
@@ -344,25 +361,28 @@ const MUTUAL_CHALLENGE: usize = 32;
 /// Logs in with CHAP: one-way, or when `chap` names the target's name and secret, mutual (RFC 7143
 /// 12.1.3). Then spit sends its own challenge with its response, and the login fails unless the target
 /// answers it with the target's secret and under that name.
-pub fn login_chap(
+pub fn login_chap_as(
     portal: &str,
     target: &str,
     initiator: &str,
+    isid: [u8; 6],
     chap: super::credentials::Chap<'_>,
     digest: &str,
 ) -> Result<Session> {
     let Some((name, target_secret)) = chap.target else {
-        return login(
+        return login_as(
             portal,
             target,
             initiator,
+            isid,
             Some((chap.user, chap.secret)),
             digest,
+            CHAP_OFFER,
         );
     };
     let (identifier, challenge) = mutual_challenge();
     let plan = Plan {
-        isid: random_isid(),
+        isid,
         chap: Some((chap.user, chap.secret)),
         chap_offer: CHAP_OFFER,
         mutual: Some(Mutual {
@@ -1056,6 +1076,17 @@ mod tests {
     #[test]
     fn random_isid_uses_the_random_format() {
         assert_eq!(random_isid()[0] >> 6, 0b10);
+    }
+
+    #[test]
+    fn a_run_numbers_its_sessions_in_the_qualifier() {
+        let base = random_isid();
+        let third = qualified(base, 3);
+        assert_eq!(third[..4], base[..4]);
+        assert_eq!(qualifier(third), 3);
+        let aside = qualified(third, qualifier(third) | ASIDE);
+        assert_eq!(aside[..4], base[..4]);
+        assert_eq!(qualifier(aside), 0x8003);
     }
 
     #[test]

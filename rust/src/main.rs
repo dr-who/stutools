@@ -20,6 +20,7 @@ mod paths;
 mod pattern;
 mod positions;
 mod progress;
+mod random;
 mod rate;
 mod sg_io;
 mod signals;

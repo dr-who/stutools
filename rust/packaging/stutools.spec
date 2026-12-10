@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.8
+Version:        3.0.9
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,12 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.9-1
+- One ISID per session for the run: at each login again, and in the checks before and after it.
+- The 30 s side check logs in with an ISID of its own.
+- iscsi/faults: the threads bench lists each portal's ISIDs.
+- Windows: an iSCSI run failed making an NVMe host ID (no /dev/urandom); only NVMe paths make one now, and random bytes come from BCryptGenRandom.
+
 * Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.8-1
 - j adds threads, not logins: a target's workers share its sessions.
 - One session and ISID per path (,N for more), on a thread of its own.

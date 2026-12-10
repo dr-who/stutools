@@ -58,6 +58,13 @@ impl Fabric for PathFabric {
         self.iscsi.identity()
     }
 
+    fn aside(&self, path: &PathSpec) -> PathSpec {
+        match path {
+            PathSpec::Iscsi(p) => PathSpec::Iscsi(self.iscsi.aside(p)),
+            PathSpec::Nvmeof(p) => PathSpec::Nvmeof(p.clone()),
+        }
+    }
+
     fn open(&self, path: &PathSpec) -> Result<(AnySession, Geometry)> {
         match path {
             PathSpec::Iscsi(p) => {

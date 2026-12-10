@@ -279,6 +279,12 @@ pub trait Fabric: Send + Sync + 'static {
     fn identity(&self) -> Option<String> {
         None
     }
+    /// The path a login on the side uses while the path's own session is up (the LUN's check every
+    /// `RECHECK_EVERY`): an iSCSI one with an ISID of its own, or the target would take it for the session
+    /// logging in again and close the session.
+    fn aside(&self, path: &Self::Path) -> Self::Path {
+        path.clone()
+    }
 }
 
 /// What a target answered SYNCHRONIZE CACHE.
@@ -637,7 +643,7 @@ impl<F: Fabric> Pool<F> {
         self.recheck_next = path + 1;
         let (tx, rx) = mpsc::channel();
         let fabric = Arc::clone(&self.fabric);
-        let spec = self.paths[path].clone();
+        let spec = self.fabric.aside(&self.paths[path]);
         std::thread::spawn(move || {
             let _ = tx.send(SendOpen(fabric.open(&spec)));
         });

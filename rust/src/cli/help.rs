@@ -155,7 +155,8 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself; one LUN per ru
                   its sessions: one per path unless N says more
   --login-per-thread
                   each worker logs in to every path itself, with its own
-                  ISIDs: j8 over 2 paths is 16 sessions
+                  ISIDs: j8 over 2 paths is 16 sessions. A session keeps
+                  its ISID at every login of the run
   --nvme HOST[:PORT]
                   list the subsystems a discovery controller reports; PORT
                   defaults to 4420, where Linux nvmet also answers

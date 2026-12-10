@@ -371,12 +371,8 @@ pub fn decode_binary(text: &str) -> Result<Vec<u8>, String> {
 /// `n` random bytes for a challenge or an identifier, from the operating system's generator; when that
 /// cannot be read, from the clock mixed by xorshift, which still never repeats within a run.
 pub fn random_bytes(n: usize) -> Vec<u8> {
-    use std::io::Read;
     let mut out = vec![0u8; n];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut out))
-        .is_ok()
-    {
+    if crate::random::fill(&mut out).is_ok() {
         return out;
     }
     let mut x = std::time::SystemTime::now()

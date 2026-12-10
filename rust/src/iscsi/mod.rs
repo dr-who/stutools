@@ -58,7 +58,7 @@ pub mod local_disk;
 mod local_lun;
 mod local_nexus;
 mod log_sense_cases;
-mod login;
+pub mod login;
 mod login_cases;
 mod login_phase_cases;
 mod login_step;

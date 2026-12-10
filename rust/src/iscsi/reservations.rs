@@ -59,6 +59,7 @@ pub(super) fn run(
             .unwrap_or_else(|| path.portal.clone()),
         target: path.target.clone(),
         lun: path.lun,
+        isid: None,
     };
     let (pa, pb, pc) = (on(0), on(1), on(2));
     // The map of I_T nexuses to target ports, reported so the run shows which portal each initiator used.

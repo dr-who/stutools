@@ -2,7 +2,6 @@
 //! Alive, and the Connect of each I/O queue. Commands here run one at a time.
 
 use std::{
-    io::Read,
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -251,11 +250,9 @@ fn check(done: &Completion, what: &str) -> Result<()> {
     ))
 }
 
-/// A random 16-byte host identifier, read from the kernel's random source.
+/// A random 16-byte host identifier, from the operating system's random source.
 pub fn random_hostid() -> Result<[u8; 16]> {
     let mut id = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut id))
-        .map_err(|e| format!("NVMe/TCP: reading a host identifier: {e}"))?;
+    crate::random::fill(&mut id).map_err(|e| format!("NVMe/TCP: making a host identifier: {e}"))?;
     Ok(id)
 }

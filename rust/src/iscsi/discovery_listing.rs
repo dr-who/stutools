@@ -62,6 +62,7 @@ pub fn discover(config: &Config) -> Result<()> {
                 portal: address.clone(),
                 target: target.clone(),
                 lun: 0,
+                isid: None,
             };
             match collect_luns(&path, initiator, chap) {
                 Ok((login, found)) => {

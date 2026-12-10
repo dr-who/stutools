@@ -376,6 +376,7 @@ pub fn run(c: Config) -> Result<Summary> {
     for p in &c.nvmeof {
         paths.push(PathSpec::Nvmeof(crate::nvme::parse_path(p)?));
     }
+    let isids = number_sessions(&c, &mut paths)?;
     crate::paths::set_dump(c.dump);
     let specs = target_specs(&c, &paths);
     let budget = memory_budget(&c, &specs, &records)?;
@@ -383,6 +384,9 @@ pub fn run(c: Config) -> Result<Summary> {
     let budget = written_maps(&c, budget, &checked, &records)?;
     let table_capacity = table_capacity(&c, &budget, records.len())?;
     let (plans, labels, hubs) = build_plans(&c, checked, &records, table_capacity)?;
+    if let Some(isids) = isids {
+        println!("{isids}");
+    }
     let position_bytes = plans
         .iter()
         .map(|p| p.position_capacity as u64 * std::mem::size_of::<Request>() as u64)
@@ -616,7 +620,16 @@ fn check_paths(c: &Config, target: Target, records: &[Request]) -> Result<Checke
     let initiator = c.iscsi_initiator.as_deref().unwrap_or("");
     let chap = credentials::chap_from_config(c)?;
     let chap_ref = chap.as_ref().map(|c| c.chap());
-    let hostid = random_hostid()?;
+    // Only an NVMe/TCP path needs a host identifier; an iSCSI target must not depend on one.
+    let hostid = if target
+        .paths
+        .iter()
+        .any(|p| matches!(p, PathSpec::Nvmeof(_)))
+    {
+        random_hostid()?
+    } else {
+        [0; 16]
+    };
     let probe = open_paths(
         &target.paths,
         IscsiFabric::new(initiator, chap_ref),
@@ -843,6 +856,83 @@ fn table_capacity(c: &Config, budget: &Budget, record_count: usize) -> Result<us
     Ok(table_capacity)
 }
 
+/// Gives each iSCSI session of the run its ISID, the same at each of its logins: the first, each login
+/// again, and the checks before and after the run. One random base, as a host has, and the session's
+/// number in the qualifier: the paths' sessions 1 up, then (`--login-per-thread`) each worker's after the
+/// one before's. Returns the line that says them.
+fn number_sessions(c: &Config, paths: &mut [PathSpec]) -> Result<Option<String>> {
+    use crate::iscsi::login::{ASIDE, qualified, random_isid};
+    let per_worker = paths
+        .iter()
+        .filter(|p| matches!(p, PathSpec::Iscsi(_)))
+        .count();
+    if per_worker == 0 {
+        return Ok(None);
+    }
+    let workers: usize = c.jobs.iter().map(|w| w.workers).sum();
+    let sessions = if c.login_per_thread && workers > 1 {
+        per_worker * workers
+    } else {
+        per_worker
+    };
+    if sessions >= ASIDE as usize {
+        return Err(format!(
+            "{sessions} iSCSI sessions: spit numbers each session's ISID, and has {} numbers",
+            ASIDE - 1
+        ));
+    }
+    let base = random_isid();
+    renumber(paths, base, 1);
+    let hex = |q: u16| {
+        qualified(base, q)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let last = sessions as u16;
+    let range = |from: u16, to: u16| {
+        if from == to {
+            hex(from)
+        } else {
+            format!("{} to {}", hex(from), hex(to))
+        }
+    };
+    Ok(Some(format!(
+        "# ISID {}: one per session, the same at each of its logins; the side check's: {}",
+        range(1, last),
+        range(ASIDE + 1, ASIDE + last)
+    )))
+}
+
+/// Numbers the iSCSI paths' sessions `first` up, with `base`'s ISID.
+fn renumber(paths: &mut [PathSpec], base: [u8; 6], first: u16) {
+    let mut next = first;
+    for path in paths {
+        if let PathSpec::Iscsi(p) = path {
+            p.isid = Some(crate::iscsi::login::qualified(base, next));
+            next += 1;
+        }
+    }
+}
+
+/// The paths of worker `k` of a target under `--login-per-thread`: sessions of its own, numbered after
+/// worker k - 1's. Worker 0 keeps the paths' own, which the checks before and after the run use too.
+fn worker_paths(paths: &[PathSpec], k: usize) -> Vec<PathSpec> {
+    let mut own = paths.to_vec();
+    let per_worker = paths
+        .iter()
+        .filter(|p| matches!(p, PathSpec::Iscsi(_)))
+        .count();
+    let base = paths.iter().find_map(|p| match p {
+        PathSpec::Iscsi(p) => p.isid,
+        PathSpec::Nvmeof(_) => None,
+    });
+    if let Some(base) = base {
+        renumber(&mut own, base, (k * per_worker + 1) as u16);
+    }
+    own
+}
+
 /// The target's sessions, shared by its workers: one login per path (`TARGET,N` for more), run by a thread
 /// of their own. Held to the LUN and size the plan saw, as a worker's own login is.
 fn share_paths(
@@ -937,7 +1027,7 @@ fn build_plans(
                 Some(file)
             }
         };
-        for (w, index) in &target.jobs {
+        for (k, (w, index)) in target.jobs.iter().enumerate() {
             let (start, end) = worker_range(w, *index, lo, hi, !records.is_empty())?;
             labels.push(if target.paths.is_empty() {
                 path.clone()
@@ -955,7 +1045,13 @@ fn build_plans(
                     None => io::open_slots(path, write, c.backend, w.depth)
                         .map_err(|e| e.to_string())?,
                 },
-                paths: paths.clone(),
+                paths: match &paths {
+                    Some(plan) if c.login_per_thread && k > 0 => Some(PathPlan {
+                        paths: worker_paths(&plan.paths, k),
+                        ..plan.clone()
+                    }),
+                    other => other.clone(),
+                },
                 shared: clients.next(),
                 work: w.clone(),
                 lo: start,
@@ -2280,6 +2376,41 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_session_keeps_one_isid_and_workers_of_their_own_get_the_next() {
+        use crate::iscsi::login::qualifier;
+        use crate::paths::PathSpec;
+        let path = |text: &str| PathSpec::Iscsi(super::iscsi_path::parse_path(text).unwrap());
+        // Two portals, the second opened as two sessions.
+        let mut paths = vec![path("h1/iqn.a:b"), path("h2/iqn.a:b"), path("h2/iqn.a:b")];
+        let base = crate::iscsi::login::random_isid();
+        super::renumber(&mut paths, base, 1);
+        let isids = |paths: &[PathSpec]| -> Vec<[u8; 6]> {
+            paths
+                .iter()
+                .map(|p| match p {
+                    PathSpec::Iscsi(p) => p.isid.unwrap(),
+                    PathSpec::Nvmeof(_) => unreachable!(),
+                })
+                .collect()
+        };
+        let own = isids(&paths);
+        assert_eq!(
+            own.iter().map(|i| qualifier(*i)).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(own.iter().all(|i| i[..4] == base[..4]));
+        // Worker 0 keeps them (the checks before and after the run use them too); worker 2 takes 7 to 9.
+        assert_eq!(isids(&super::worker_paths(&paths, 0)), own);
+        let third = isids(&super::worker_paths(&paths, 2));
+        assert_eq!(
+            third.iter().map(|i| qualifier(*i)).collect::<Vec<_>>(),
+            [7, 8, 9]
+        );
+        // A path is the same place whatever its session's ISID.
+        assert!(super::worker_paths(&paths, 2) == paths);
+    }
+
     #[test]
     fn workers_are_named_in_runs() {
         assert_eq!(super::workers_named(&[3]), "worker 3");

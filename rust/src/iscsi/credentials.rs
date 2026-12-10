@@ -3,7 +3,7 @@
 //! an environment variable, never from the command line. A login that may need them goes without security
 //! first and uses CHAP only when the target answers with an authentication failure.
 
-use super::login::{Negotiated, login, login_chap};
+use super::login::{CHAP_OFFER, Negotiated, login_as, login_chap_as, random_isid};
 use super::path::Path;
 use super::session::Session;
 use crate::{Result, cli::Config};
@@ -212,11 +212,22 @@ pub fn login_with_fallback(
     chap: Option<Chap<'_>>,
     digest: &str,
 ) -> Result<Session> {
-    match login(&path.portal, &path.target, initiator, None, digest) {
+    // The path's session keeps its ISID at every login; a path without one gets a new one.
+    let isid = path.isid.unwrap_or_else(random_isid);
+    let plain = login_as(
+        &path.portal,
+        &path.target,
+        initiator,
+        isid,
+        None,
+        digest,
+        CHAP_OFFER,
+    );
+    match plain {
         Ok(session) => Ok(session.for_lun(path)),
         Err(e) if e.contains("authentication failure") => match chap {
             None => Err(format!("{e}: {NEEDS_CHAP}")),
-            Some(chap) => login_chap(&path.portal, &path.target, initiator, chap, digest)
+            Some(chap) => login_chap_as(&path.portal, &path.target, initiator, isid, chap, digest)
                 .map(|s| s.for_lun(path))
                 .map_err(|e| chap_failure(&e, chap, "")),
         },

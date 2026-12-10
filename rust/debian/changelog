@@ -1,3 +1,15 @@
+stutools (3.0.9-1) unstable; urgency=medium
+
+  * One ISID per session for the run: at each login again, and in the
+    checks before and after it (a random base, the session's number in
+    the qualifier); the run prints them.
+  * The 30 s side check logs in with an ISID of its own.
+  * iscsi/faults: the threads bench lists each portal's ISIDs.
+  * Windows: an iSCSI run failed making an NVMe host ID (no /dev/urandom);
+    only NVMe paths make one now, and random bytes come from BCryptGenRandom.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 22:00:00 +1300
+
 stutools (3.0.8-1) unstable; urgency=medium
 
   * j adds threads, not logins: a target's workers share its sessions.

@@ -170,6 +170,17 @@ impl Fabric for IscsiFabric {
         format!("{} {}", path.portal, path.target)
     }
 
+    /// The path with its session's side ISID: the same qualifier with `ASIDE` set.
+    fn aside(&self, path: &Path) -> Path {
+        use super::login::{ASIDE, qualified, qualifier};
+        Path {
+            isid: path
+                .isid
+                .map(|isid| qualified(isid, qualifier(isid) | ASIDE)),
+            ..path.clone()
+        }
+    }
+
     /// The IDs and serial every path is held to; the long T10 vendor ID is left out when there is another.
     fn identity(&self) -> Option<String> {
         let (id, _) = self.reached()?;
@@ -547,6 +558,7 @@ mod tests {
             portal: portal.into(),
             target: target.into(),
             lun,
+            isid: None,
         };
         assert!(
             fabric

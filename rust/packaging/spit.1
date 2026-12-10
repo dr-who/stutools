@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 3.0.8" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.9" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -346,7 +346,10 @@ to restart the target, for example 'systemctl restart target'.
 Each worker (j) logs in to every path itself, with its own ISIDs, as the
 workers of spit 3.0.7 and earlier did: j8 over two paths is 16 sessions, 16
 I_T nexuses to the target. By default a target's workers share its sessions,
-one per path (N with ,N), as one host's threads would.
+one per path (N with ,N), as one host's threads would. Each session keeps its
+ISID for the run (one random base, the session's number in the qualifier), at
+every login again and in the checks before and after it; the 30 second side
+check logs in with an ISID of its own, so it never reinstates a live session.
 .TP
 .BI \-\-policy " rr|rrr|random|fastest"
 How a workload picks each request's path, among the paths in the best ALUA

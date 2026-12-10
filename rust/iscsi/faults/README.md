@@ -14,7 +14,7 @@ spit against istgt with faults injected while it runs. Needs Docker with privile
 | net | netem on one path: 20 ms delay; every packet lost for 42 s; 0.1% corrupt; an MTU black hole (packets of 2 KiB and more dropped) |
 | ids | the listing (`spit --iscsi HOST`): one server, and two with the same target names, other LU files or one shared |
 | proxy | `faultproxy.py` in front of the target: it logs spit out (Async Message 1), drops the connection (2), sends a SCSI event (0), closes the connection, flips a data byte, stops answering, refuses logins |
-| threads | `j64` over two paths: one session each; `--login-per-thread`: one per worker; `TARGET,3`; `-v` and `v` through shared sessions; a path drops under eight workers |
+| threads | `j64` over two paths: one session each; `--login-per-thread`: one per worker; `TARGET,3`; `-v` and `v` through shared sessions; a path drops under eight workers. Each portal's logins with their ISIDs |
 
 What spit does:
 
@@ -27,4 +27,4 @@ What spit does:
 | a failed read or write | `*error* READ(10) of N blocks at LBA L: <status in words>`; the check after the run says whether the LUN is still the same |
 | IDs made from the name, counted serials, one file under two names, two servers under one name | the listing's NOTE: `HASHED ID`, `SERIAL NOT RANDOM`, `SAME DATA`, `DATA DIFFERS`, `DUPLICATE SERIAL`, each with a `*warning*` |
 | writes the target cannot store | `*error* after the run, SYNCHRONIZE CACHE failed … data this run wrote may be lost` |
-| many workers (`j`) | one session per path, counted on the target, and one login again after a drop |
+| many workers (`j`) | one session per path, counted on the target, and one login again after a drop; each session one ISID at every login of the run |

@@ -144,6 +144,7 @@ fn targets(
                     portal: address,
                     target: t.target.clone(),
                     lun: 0,
+                    isid: None,
                 });
             }
         }
