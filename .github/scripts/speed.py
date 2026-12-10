@@ -15,7 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SPIT = ROOT / "rust" / "target" / "release" / ("spit.exe" if os.name == "nt" else "spit")
 FILE = pathlib.Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "spit-speed.img"
 # Each block size alone, then over 64 workers splitting the file.
-PAIRS = [("ws1k4086", "ws1k4086j64q4"), ("ws1k4096", "ws1k4096j64q4"), ("ws1k4", "ws1k4j64")]
+PAIRS = [("ws1k4096", "ws1k4096j64q4"), ("ws1k4", "ws1k4j64")]
 
 
 def run(workload):

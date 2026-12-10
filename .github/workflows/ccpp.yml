@@ -45,7 +45,7 @@ jobs:
       - run: cargo +stable clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +stable test --manifest-path rust/Cargo.toml --release --locked
       - run: cargo +stable build --manifest-path rust/Cargo.toml --release --locked
-      # How fast spit writes here (ws1 at k4086, k4096 and k4; one worker and j64), into the job summary.
+      # How fast spit writes here (ws1 at k4096 and k4; one worker and j64), into the job summary.
       - if: runner.os != 'Windows'
         run: python3 .github/scripts/speed.py
       - if: runner.os == 'Windows'
