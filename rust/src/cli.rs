@@ -2,6 +2,7 @@ use crate::Result;
 use std::path::PathBuf;
 
 mod help;
+mod hints;
 mod units;
 mod workload;
 
@@ -98,9 +99,12 @@ fn expand_options(args: Vec<String>) -> Result<Vec<String>> {
                 continue;
             }
             let takes = matches!(arg.as_str(), "--backend" | "--memory");
-            out.push(arg);
             if takes {
-                out.push(it.next().ok_or("missing option value")?);
+                let value = it.next().ok_or_else(|| hints::missing_value(&arg))?;
+                out.push(arg);
+                out.push(value);
+            } else {
+                out.push(arg);
             }
             continue;
         }
@@ -118,11 +122,12 @@ fn expand_options(args: Vec<String>) -> Result<Vec<String>> {
         if takes && arg.len() > 2 {
             out.push(arg[..2].into());
             out.push(arg[2..].into());
+        } else if takes {
+            let value = it.next().ok_or_else(|| hints::missing_value(&arg))?;
+            out.push(arg);
+            out.push(value);
         } else {
             out.push(arg);
-            if takes {
-                out.push(it.next().ok_or("missing option value")?);
-            }
         }
     }
     Ok(out)
@@ -165,6 +170,7 @@ fn target_paths(
     portals: &[String],
     lun: Option<u32>,
     nsid: Option<u32>,
+    others: &[String],
 ) -> Result<()> {
     if names.is_empty() {
         if lun.is_some() || nsid.is_some() {
@@ -180,7 +186,7 @@ fn target_paths(
         return Ok(());
     }
     if portals.is_empty() {
-        return Err("--target needs --portal HOST[:PORT], the address to connect to".into());
+        return Err(hints::no_portal(&names[0], others));
     }
     if let Some(p) = portals
         .iter()
@@ -325,7 +331,20 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
     let mut portals: Vec<String> = Vec::new();
     let mut lun: Option<u32> = None;
     let mut nsid: Option<u32> = None;
+    // Words where an option belongs: a bare target name, address, path or file; said after the loop, with
+    // the rest of the command in the commands that would run.
+    let mut bare: Vec<&String> = Vec::new();
+    // Where an option is in the command, for a hint that puts the command right.
+    let at = |flag: &String| {
+        args.iter()
+            .position(|a| std::ptr::eq(a, flag))
+            .unwrap_or_default()
+    };
     while let Some(flag) = it.next() {
+        if !flag.starts_with('-') || flag == "-" {
+            bare.push(flag);
+            continue;
+        }
         camera_conflict |= matches!(
             flag.as_str(),
             "-f" | "-G" | "-b" | "-v" | "--recreate" | "-p" | "-S" | "-K" | "-E" | "-T"
@@ -396,9 +415,10 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
             }
             _ => {}
         }
-        let v = it
-            .next()
-            .ok_or_else(|| format!("missing value for {flag}"))?;
+        let v = it.next().ok_or_else(|| hints::no_value(&args, at(flag)))?;
+        if let Some(hint) = hints::misplaced(&args, at(flag)) {
+            return Err(hint);
+        }
         match flag.as_str() {
             "-f" => c.files.push(v.into()),
             "--iscsi" | "--scsi" => c.iscsi.extend(crate::paths::expand_connections(v)?),
@@ -481,7 +501,8 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
                 if length > 4094 {
                     return Err("command too long".into());
                 }
-                c.jobs.push(workload(v)?);
+                c.jobs
+                    .push(workload(v).map_err(|e| hints::workload(v, &e))?);
             }
             "-G" => {
                 c.range = Some(if let Some((a, b)) = v.split_once('-') {
@@ -570,10 +591,29 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
                     .ok_or("expected -K read_count,write_count")?;
                 c.expected = Some((integer(a)?, integer(b)?));
             }
-            _ => return Err(format!("unsupported option {flag}")),
+            _ => return Err(hints::unknown_option(&args, at(flag))),
         }
     }
-    target_paths(&mut c, &target_names, &portals, lun, nsid)?;
+    // The command without its bare words, for the commands a hint shows.
+    let others: Vec<String> = args
+        .iter()
+        .filter(|a| !bare.iter().any(|b| std::ptr::eq(*b, *a)))
+        .cloned()
+        .collect();
+    if !bare.is_empty() {
+        let bare: Vec<String> = bare.into_iter().cloned().collect();
+        return Err(hints::bare_words(&bare, &others));
+    }
+    target_paths(&mut c, &target_names, &portals, lun, nsid, &others)?;
+    // A portal alone lists its targets; a workload needs one of them.
+    if !c.jobs.is_empty()
+        && !c.compliance
+        && c.hold.is_none()
+        && !c.hold_probe
+        && let Some(host) = c.iscsi.iter().find(|p| !p.contains('/'))
+    {
+        return Err(hints::which_target(host, &others));
+    }
     if fsfiller {
         if c.cameras.is_some() || c.prefixes.len() != 1 || !c.files.is_empty() || !c.jobs.is_empty()
         {
@@ -716,10 +756,18 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
         return Ok(Some(c));
     }
     if c.files.is_empty() && c.prefixes.is_empty() {
-        return Err("specify -f FILE or -F PREFIX".into());
+        return Err(hints::nothing_to_run(&others));
     }
     if c.jobs.is_empty() {
-        return Err("specify -c WORKLOAD".into());
+        let (flag, file) = match c.files.first() {
+            Some(f) => ("-f", f),
+            None => ("-F", &c.prefixes[0]),
+        };
+        return Err(hints::no_workload(
+            flag,
+            &file.display().to_string(),
+            &others,
+        ));
     }
     if let Some((lo, hi)) = c.range
         && lo >= hi
@@ -858,11 +906,16 @@ mod tests {
         .unwrap();
         assert_eq!(c.nvmeof, ["h1/nqn.2014-08.x:sub/1"]);
         assert_eq!(c.iscsi, ["h3/iqn.b"]);
-        // Portals alone list what they offer.
-        let c = run(&["--portal", "h1,h2,h3"]).unwrap().unwrap();
+        // Portals alone list what they offer; a workload needs a target on them.
+        let c = parse(args(&["--portal", "h1,h2,h3"])).unwrap().unwrap();
         assert_eq!(c.iscsi, ["h1", "h2", "h3"]);
+        assert!(
+            run(&["--portal", "h1,h2,h3"])
+                .unwrap_err()
+                .contains("which target?")
+        );
         for (bad, why) in [
-            (&["--target", "iqn.a"][..], "--target needs --portal"),
+            (&["--target", "iqn.a"][..], "--target iqn.a needs --portal"),
             (&["--portal", "h1/iqn.a"][..], "a portal is HOST[:PORT]"),
             (&["--lun", "1"][..], "need --target"),
             (
@@ -886,11 +939,15 @@ mod tests {
             ),
             (
                 &["--target", "10.0.0.1", "--portal", "h"][..],
-                "a target name starts with",
+                "run it: spit --target IQN --portal h --initiator-iqn iqn.i -c r",
             ),
             (
                 &["--target", "iqn.a", "--portal", "iqn.a"][..],
-                "a portal is HOST[:PORT]",
+                "run it: spit --target iqn.a --portal HOST --initiator-iqn",
+            ),
+            (
+                &["--target", "h1", "--portal", "h2"][..],
+                "a target name starts with",
             ),
             (
                 &["--target", "iqn.a", "--portal", "h1,,h2"][..],

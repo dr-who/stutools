@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.9
+Version:        3.0.10
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,9 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.10-1
+- A command spit cannot run comes back put right: a bare target name, address, path or iscsi:// URL; iscsiadm's -m, -T, -p; fio's workload names; guessed and misspelt options (--iqn, --host, --protal). A CHAP secret is never repeated.
+
 * Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.9-1
 - One ISID per session for the run: at each login again, and in the checks before and after it.
 - The 30 s side check logs in with an ISID of its own.

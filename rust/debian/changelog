@@ -1,3 +1,13 @@
+stutools (3.0.10-1) unstable; urgency=medium
+
+  * A command spit cannot run comes back put right, with the user's own
+    target, address and options: a bare target name, address, path or
+    iscsi:// URL; iscsiadm's -m, -T and -p; fio's workload names; guessed
+    and misspelt options (--iqn, --host, --protal). A secret is never
+    repeated.
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 23:30:00 +1300
+
 stutools (3.0.9-1) unstable; urgency=medium
 
   * One ISID per session for the run: at each login again, and in the

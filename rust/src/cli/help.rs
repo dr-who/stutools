@@ -103,7 +103,14 @@ pub(super) fn help_all() {
         crate::memory::default_budget() as f64 / 1073741824.
     );
     println!(
-        r#"spit {} (Rust) - Stu's powerful I/O tester
+        "{}",
+        ALL.replace("@VERSION@", env!("CARGO_PKG_VERSION"))
+            .replace("@NETWORK@", &network())
+    );
+}
+
+/// The long help, printed by --help all.
+const ALL: &str = r#"spit @VERSION@ (Rust) - Stu's powerful I/O tester
 
 USAGE
   spit -f TARGET -c WORKLOAD [options]
@@ -236,7 +243,7 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself; one LUN per ru
                   being what restarts the target, e.g. 'systemctl restart target'
 
 EXAMPLES: iSCSI AND NVMe/TCP
-{NETWORK}
+@NETWORK@
 
 WORKLOAD TOKENS (whitespace allowed inside a quoted workload)
   r / w / rw      reads / writes / 50:50 mix; rrw means 2:1 reads:writes
@@ -335,8 +342,13 @@ for those workflows. See README.md and man spit. Invalid/incomplete I/O fails.
 
 "Premature optimization is the root of all evil." - Donald Knuth
 "There is no Rule 6." - Rob Pike
-Bring back Pluto as a planet."#,
-        env!("CARGO_PKG_VERSION"),
-        NETWORK = network()
-    );
+Bring back Pluto as a planet."#;
+
+/// Every option the help names, for a hint to tell a typo from an option.
+pub(super) fn options() -> impl Iterator<Item = &'static str> {
+    [ALL, NETWORK].into_iter().flat_map(|text| {
+        text.split(|c: char| c.is_whitespace() || "[](),|=".contains(c))
+            .filter(|w| w.starts_with("--") && w.len() > 2)
+            .map(|w| w.trim_end_matches(['.', ':', ';']))
+    })
 }
