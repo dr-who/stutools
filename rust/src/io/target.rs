@@ -46,9 +46,8 @@ pub fn validate_target(path: &Path, write: bool) -> crate::Result<()> {
     Native::check_target(path, write)?;
     if path.is_dir() {
         return Err(format!(
-            "{} is a directory, not an I/O file; -F takes a file prefix, e.g. -F \"{}\" -G 1MiB -c ws1x1, then repeat with -c rs0 to read it",
-            path.display(),
-            path.join("spit-test").display()
+            "{0} is a directory, not an I/O file; -F {0} runs on files in it (spit.0001, ...): make them with -F {0} -G 1GiB -c ws1x1, then read with -c rs0",
+            path.display()
         ));
     }
     Ok(())

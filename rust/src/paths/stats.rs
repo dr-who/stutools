@@ -103,9 +103,16 @@ pub fn print_totals() {
         return;
     }
     println!("per-path totals:");
-    println!(
-        "  {:<44}{:>10}{:>10}{:>10}{:>12}{:>12}{:>12}{:>11}{:>8}{:>12}{:>8}  ALUA",
-        "path",
+    for line in table(&totals) {
+        println!("{line}");
+    }
+}
+
+/// The per-path table: the numbers, then the ALUA state, then the path last, since a path's length varies
+/// and the columns before it then line up.
+fn table(totals: &[(String, PathStats)]) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  {:>10}{:>10}{:>10}{:>12}{:>12}{:>12}{:>11}{:>8}{:>12}{:>8}  {:<13}  path",
         "ops",
         "reads",
         "writes",
@@ -115,18 +122,18 @@ pub fn print_totals() {
         "failovers",
         "drops",
         "reconnects",
-        "max qd"
-    );
-    for (label, t) in totals.iter() {
+        "max qd",
+        "ALUA"
+    )];
+    for (label, t) in totals {
         let ops = t.reads + t.writes;
         let avg = if ops == 0 {
             0.0
         } else {
             t.nanos_total as f64 / ops as f64 / 1e6
         };
-        println!(
-            "  {:<44}{:>10}{:>10}{:>10}{:>12.1}{:>12.3}{:>12.3}{:>11}{:>8}{:>12}{:>8}  {}",
-            label,
+        lines.push(format!(
+            "  {:>10}{:>10}{:>10}{:>12.1}{:>12.3}{:>12.3}{:>11}{:>8}{:>12}{:>8}  {:<13}  {label}",
             ops,
             t.reads,
             t.writes,
@@ -138,6 +145,38 @@ pub fn print_totals() {
             t.reconnects,
             t.inflight_max,
             alua_name(t.alua)
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_path_is_last_so_the_columns_line_up() {
+        let mut short = super::PathStats::default();
+        short.record(false, 4096, 1_000_000);
+        short.alua = Some(1);
+        let long = super::PathStats {
+            alua: Some(0),
+            ..short
+        };
+        let lines = super::table(&[
+            ("10.0.0.1:3260 iqn.a:b".into(), short),
+            (
+                "172.16.10.107:3260 iqn.2026-10.com.exaba:kylesvol:exabd8681b64f756926fe7a46f0"
+                    .into(),
+                long,
+            ),
+        ]);
+        let at = lines[0].find("path").unwrap();
+        assert!(lines[1][at..].starts_with("10.0.0.1:3260"), "{lines:#?}");
+        assert!(
+            lines[2][at..].starts_with("172.16.10.107:3260"),
+            "{lines:#?}"
         );
+        let alua = lines[0].find("ALUA").unwrap();
+        assert!(lines[1][alua..].starts_with("non-optimized"));
+        assert!(lines[2][alua..].starts_with("optimized"));
     }
 }

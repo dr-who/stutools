@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 3.0.10" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.11" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -173,7 +173,9 @@ the default range. New or unsized targets require an explicit size.
 .TP
 .BI \-F " PREFIX"
 One target per expanded worker, PREFIX.0001, PREFIX.0002, and so on.
-PREFIX is a filename prefix, not a directory. Read workloads require files
+A directory, or a Windows drive such as E:, holds the files: DIR/spit.0001,
+DIR/spit.0002, and so on. On Windows a new file is written once, in order,
+before the run. Read workloads require files
 initialized earlier, for example using -c ws1x1 with the same prefix, size
 and worker count. Reading never creates missing files.
 .TP

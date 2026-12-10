@@ -79,7 +79,7 @@ pub fn validate_target(path: &Path, write: bool) -> crate::Result<()> {
     {
         let fs = filesystem(d).unwrap_or_else(|| "unknown".into());
         return Err(format!(
-            "{} is a filesystem root ({fs}), not a test file. -F takes a file prefix: create disposable files with -F {d}:\\spit-test -G 1MiB -c ws1x1, then read with -F {d}:\\spit-test -G 1MiB -c rs0. For raw volume reads use -f \\\\.\\{d}: -c rs0 (Administrator required); the volume contains a filesystem. Virtual filesystems may not expose a raw block device",
+            "{} is a filesystem root ({fs}), not a test file. -F {d}: runs on files in it ({d}:\\spit.0001, ...): make them with -F {d}: -G 1GiB -c ws1x1, then read with -F {d}: -c rs0. For raw volume reads use -f \\\\.\\{d}: -c rs0 (Administrator required); the volume contains a filesystem. Virtual filesystems may not expose a raw block device",
             path.display()
         ));
     }

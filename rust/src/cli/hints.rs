@@ -795,6 +795,74 @@ pub(super) fn workload(value: &str, error: &str) -> String {
     )
 }
 
+/// A Windows drive root (`E:`, `E:\`) or a directory: a file system, not a disk or file.
+pub(super) fn is_file_system(path: &std::path::Path) -> bool {
+    let b = path.as_os_str().as_encoded_bytes();
+    let drive = b.len() >= 2
+        && b.len() <= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b.get(2).is_none_or(|c| b"\\/".contains(c));
+    (cfg!(windows) && drive) || path.is_dir()
+}
+
+/// `-f` on a file system: spit runs on test files in it, made with -F and sized with -G.
+pub(super) fn file_system(path: &str, args: &[String]) -> String {
+    let b = path.as_bytes();
+    let drive = cfg!(windows) && b.len() <= 3 && b.get(1) == Some(&b':');
+    let what = if drive {
+        "a drive with a filesystem"
+    } else {
+        "a directory"
+    };
+    // A drive's volume itself, read-only: Windows takes no raw writes from spit.
+    let volume = drive.then(|| {
+        (
+            "or read the volume itself (Administrator)",
+            format!(r"spit -f \\.\{} -c rs0k4q32j4 -t 5", &path[..2]),
+        )
+    });
+    let mut c = Command(Vec::new());
+    let mut given = args.iter();
+    while let Some(w) = given.next() {
+        match given.as_slice().first() {
+            Some(v) if w == "-f" && v == path => {
+                c.0.extend(["-F".to_string(), path.to_string()]);
+                given.next();
+            }
+            _ => c.0.push(w.clone()),
+        }
+    }
+    if !c.has("-G") {
+        c.0.extend(words(&["-G", "4GiB"]));
+    }
+    let workload = c
+        .value(&["-c"])
+        .and_then(|v| super::workload::workload(v).ok());
+    let workers = workload.as_ref().map_or(4, |w| w.workers);
+    let writes_only = workload.as_ref().is_some_and(|w| w.read_probability == 0.);
+    let mut out = format!(
+        "{path} is {what}: spit runs on test files in it, -F {path} (spit.0001, ...), sized with -G"
+    );
+    if writes_only {
+        return out + &rows(&[("run it", c.text())]);
+    }
+    let mut once = c.logging_in();
+    let j = if workers > 1 {
+        format!("j{workers}")
+    } else {
+        String::new()
+    };
+    once.0.extend(["-c".to_string(), format!("ws1k64q32{j}x1")]);
+    let mut lines = vec![
+        ("write them once, in order", once.text()),
+        (c.runs(), c.running().text()),
+    ];
+    lines.extend(volume);
+    out += &rows(&lines);
+    out
+}
+
 /// Nothing to run on: no target, disk or file.
 pub(super) fn nothing_to_run(others: &[String]) -> String {
     let on = |words_before: &[&str]| {
@@ -1052,6 +1120,22 @@ mod tests {
                 "san.lab".into(),
                 "an address: list its targets: spit --iscsi san.lab".into(),
             ),
+            (
+                "-f .".into(),
+                ". is a directory: spit runs on test files in it, -F .".into(),
+            ),
+            (
+                "-f .".into(),
+                "write them once, in order:     spit -F . -G 4GiB -c ws1k64q32j4x1\n".into(),
+            ),
+            (
+                "-f . -c rs0k4j8".into(),
+                "spit -F . -G 4GiB -c ws1k64q32j8x1\n".into(),
+            ),
+            (
+                "-f . -c ws0".into(),
+                "run it: spit -F . -c ws0 -G 4GiB".into(),
+            ),
         ] {
             let said = hint(&command);
             assert!(
@@ -1090,6 +1174,27 @@ mod tests {
             )),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_drive_is_a_file_system_on_windows_only() {
+        use std::path::Path;
+        for drive in ["d:", "D:\\", "d:/"] {
+            assert_eq!(is_file_system(Path::new(drive)), cfg!(windows), "{drive}");
+        }
+        assert!(!is_file_system(Path::new("d:x")));
+        assert!(is_file_system(Path::new(".")));
+        if cfg!(windows) {
+            let said = file_system("d:", &split("-f d:"));
+            assert!(
+                said.contains("spit -F d: -G 4GiB -c rs0k4q32j4 -t 5\n"),
+                "{said}"
+            );
+            assert!(
+                said.ends_with(r"spit -f \\.\d: -c rs0k4q32j4 -t 5"),
+                "{said}"
+            );
+        }
     }
 
     #[test]

@@ -1000,7 +1000,7 @@ fn directory_target_explains_file_test_syntax() {
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(
-        error.contains("directory") && error.contains("-F") && error.contains("prefix"),
+        error.contains("directory") && error.contains("-F") && error.contains("spit.0001"),
         "{error}"
     );
 }

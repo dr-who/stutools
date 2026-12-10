@@ -249,6 +249,7 @@ fn target_specs(c: &Config, paths: &[PathSpec]) -> Vec<Target> {
         .collect::<Vec<_>>();
     let mut sequence = 0;
     for prefix in &c.prefixes {
+        let prefix = prefix_base(prefix);
         for job in &jobs {
             sequence += 1;
             let mut name = prefix.as_os_str().to_owned();
@@ -1097,8 +1098,64 @@ fn open_target(
     if regular && (create || actual.is_some_and(|n| hi > n)) {
         file.set_len(hi)
             .map_err(|e| format!("set file length to {hi} bytes for {}: {e}", path.display()))?;
+        if cfg!(windows) && write {
+            lay_out(path, actual.unwrap_or(0).min(hi), hi)?;
+        }
     }
     Ok(file)
+}
+
+/// `-F` with a directory, or a Windows drive (`E:`), puts the files in it: `DIR/spit.0001`. Any other
+/// prefix is the start of each file's name: `PREFIX.0001`.
+pub(crate) fn prefix_base(prefix: &Path) -> PathBuf {
+    let text = prefix.as_os_str().to_string_lossy();
+    let b = text.as_bytes();
+    if cfg!(windows) && b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return PathBuf::from(format!("{text}\\spit"));
+    }
+    if prefix.is_dir() {
+        prefix.join("spit")
+    } else {
+        prefix.to_path_buf()
+    }
+}
+
+/// Writes a file's new part, `[from, to)`, once in order, before the run. Windows keeps how far a file has
+/// been written: a write past that point waits while it writes zeros up to it, so on a new file a random
+/// write far in waits for gigabytes, and the run shows no I/O for seconds or minutes.
+fn lay_out(path: &Path, from: u64, to: u64) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    if from >= to {
+        return Ok(());
+    }
+    let started = Instant::now();
+    println!(
+        "# {}: writing its {:.1} MiB once, in order (Windows makes a write past a new file's written end \
+         wait while it writes zeros up to it)",
+        path.display(),
+        (to - from) as f64 / 1048576.
+    );
+    let fail = |e: std::io::Error| format!("write {} once before the run: {e}", path.display());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(fail)?;
+    file.seek(SeekFrom::Start(from)).map_err(fail)?;
+    let zeros = vec![0u8; 1 << 20];
+    let mut at = from;
+    while at < to {
+        let n = (to - at).min(zeros.len() as u64) as usize;
+        file.write_all(&zeros[..n]).map_err(fail)?;
+        at += n as u64;
+    }
+    file.sync_all().map_err(fail)?;
+    let seconds = started.elapsed().as_secs_f64();
+    println!(
+        "# {}: written in {seconds:.1} s ({:.0} MiB/s)",
+        path.display(),
+        (to - from) as f64 / 1048576. / seconds.max(1e-9)
+    );
+    Ok(())
 }
 
 /// Runs the preconditioning workload over the target before the measured workers start.
@@ -2376,6 +2433,27 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_directory_prefix_holds_the_files_and_laying_out_writes_the_new_part() {
+        let dir = std::env::temp_dir().join(format!("spit-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(super::prefix_base(&dir), dir.join("spit"));
+        assert_eq!(super::prefix_base(&dir.join("run")), dir.join("run"));
+        let file = dir.join("laid");
+        std::fs::write(&file, [7u8; 4096]).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(3 << 20)
+            .unwrap();
+        super::lay_out(&file, 4096, 3 << 20).unwrap();
+        let data = std::fs::read(&file).unwrap();
+        assert_eq!(data.len(), 3 << 20);
+        assert!(data[..4096].iter().all(|&b| b == 7) && data[4096..].iter().all(|&b| b == 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn each_session_keeps_one_isid_and_workers_of_their_own_get_the_next() {
         use crate::iscsi::login::qualifier;

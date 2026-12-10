@@ -126,6 +126,7 @@ START HERE (writes overwrite the selected range)
 TARGETS AND RUN LIMITS
   -f FILE         file/device; repeat for several targets
   -F PREFIX       one file per worker: PREFIX.0001, PREFIX.0002, ...
+                  -F DIR or -F E: puts DIR/spit.0001, ... in it
                   initialize new test files with -c ws1x1 before reading
   -G SIZE         bytes [0,SIZE); -G LOW-HIGH selects [LOW,HIGH)
                   bare numbers are decimal GB; KiB/MiB/GiB are exact

@@ -604,6 +604,12 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
         let bare: Vec<String> = bare.into_iter().cloned().collect();
         return Err(hints::bare_words(&bare, &others));
     }
+    // A drive or directory is a file system: spit runs on files in it, with -F.
+    if !c.compliance
+        && let Some(f) = c.files.iter().find(|f| hints::is_file_system(f))
+    {
+        return Err(hints::file_system(&f.display().to_string(), &others));
+    }
     target_paths(&mut c, &target_names, &portals, lun, nsid, &others)?;
     // A portal alone lists its targets; a workload needs one of them.
     if !c.jobs.is_empty()

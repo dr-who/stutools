@@ -43,13 +43,18 @@ On Windows use `.\spit.exe` from the extracted directory. The first two examples
 also work on macOS and Windows; both use direct (unbuffered) I/O by default.
 
 Windows drive roots such as `E:` and `E:\` name a filesystem, not a test file.
-`-F` takes a **file prefix** and creates `PREFIX.0001`, `PREFIX.0002`, etc.,
-one file per worker. Initialize disposable files before reading them:
+`-F` makes one file per worker: `-F E:` or `-F DIR` puts `spit.0001`,
+`spit.0002`, ... in it, and any other `-F PREFIX` makes `PREFIX.0001`, ...
+Initialize disposable files before reading them:
 
 ```bat
-spit -F E:\spit-test -G 1MiB -c ws1x1 -v
-spit -F E:\spit-test -G 1MiB -c rs0 -t 10 -s 0.1
+spit -F E: -G 4GiB -c ws1k64q32j4x1
+spit -F E: -G 4GiB -c rs0k4q32j4 -t 10
 ```
+
+On Windows, spit writes a new file once, in order, before the run: Windows
+makes a write past a file's written end wait while it writes zeros up to it,
+so random writes to a new file would stall.
 
 For a non-destructive raw **volume** read, run as Administrator:
 `spit -f \\.\C: -c rs0 -G 1GiB`. Keep the two leading backslashes and omit

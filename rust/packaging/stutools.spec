@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.10
+Version:        3.0.11
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,12 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.11-1
+- The per-path table puts the path last, so its columns line up.
+- -f on a drive (E:) or directory says it is a filesystem and gives the -F and -G commands to run on it.
+- -F with a directory or drive puts the files in it: E:\spit.0001, ...
+- Windows: a new file is written once, in order, before the run; a random write past a new file's written end otherwise waits while Windows writes zeros up to it, and the run shows no I/O.
+
 * Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.10-1
 - A command spit cannot run comes back put right: a bare target name, address, path or iscsi:// URL; iscsiadm's -m, -T, -p; fio's workload names; guessed and misspelt options (--iqn, --host, --protal). A CHAP secret is never repeated.
 
