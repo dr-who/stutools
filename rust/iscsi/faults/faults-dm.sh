@@ -39,5 +39,10 @@ run $P -c rs0k4 -t 12; sleep 6; table "0 $S error"; sleep 3; table "$good"; fini
 section "the same, writes read back at once (v)"
 run $P -c ws0k4v -t 12; sleep 6; table "0 $S error"; sleep 3; table "$good"; finish
 
+section "the device holds every I/O for 8 s at 6 s (suspended), under both paths: slow, not lost; nothing drops"
+table "$good"
+run $P -c rs0k4 -t 20; sleep 6; dmsetup suspend spitbad; echo 3 > /proc/sys/vm/drop_caches; sleep 8
+dmsetup resume spitbad; finish
+
 kill $ISTGT; wait $ISTGT 2>/dev/null
 dmsetup remove spitbad; losetup -d $LOOP

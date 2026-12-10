@@ -160,6 +160,10 @@ impl Watch {
         self.paths.clear();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn add(&mut self, path: usize, socket: Socket) {
         self.entries.push(sys::entry(socket));
         self.paths.push(path);

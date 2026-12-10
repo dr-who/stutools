@@ -1,5 +1,6 @@
 //! iSCSI as a path transport for the shared multi-path pool: `IscsiFabric` logs in to a portal and reads
-//! the LUN's geometry, and a session sends each request as one READ(10) or WRITE(10).
+//! the LUN's geometry, and a session sends each request as one READ(10) or WRITE(10), or READ(16) or
+//! WRITE(16) past their reach.
 
 use super::credentials::{Chap, ChapSecrets, login_with_fallback};
 use super::path::Path;
@@ -17,6 +18,24 @@ pub struct IscsiFabric {
     chap: Option<ChapSecrets>,
     /// The LUN the first path reached (its VPD 0x83 logical unit designators) and that path's label.
     first_lun: Mutex<Option<(String, String)>>,
+}
+
+/// Set by `--no-digest`: sessions for I/O offer no header or data digest.
+static NO_DIGEST: AtomicBool = AtomicBool::new(false);
+
+/// Makes the run's sessions offer no digests (`--no-digest`), or CRC32C first, the default.
+pub fn set_no_digest(on: bool) {
+    NO_DIGEST.store(on, Ordering::Relaxed);
+}
+
+/// What a session for I/O offers for HeaderDigest and DataDigest: CRC32C first, which a target that
+/// supports it takes, unless `--no-digest`.
+pub fn digest_offer() -> &'static str {
+    if NO_DIGEST.load(Ordering::Relaxed) {
+        "None"
+    } else {
+        "CRC32C,None"
+    }
 }
 
 /// Whether the LUN's details have been printed, and the path lines printed so far: once per run, though the
@@ -199,7 +218,7 @@ impl Fabric for IscsiFabric {
 
     fn open(&self, path: &Path) -> Result<(Session, Geometry)> {
         let chap = self.chap.as_ref().map(ChapSecrets::chap);
-        let mut session = login_with_fallback(path, &self.initiator, chap, "CRC32C,None")?;
+        let mut session = login_with_fallback(path, &self.initiator, chap, digest_offer())?;
         let inquiry = scsi::inquiry(&mut session).map_err(|e| missing(e, &mut session, path))?;
         // No LUN behind the number: qualifier 3, or 0 with no device type (1Fh), as some targets say it.
         if inquiry.qualifier == scsi::NOT_CONNECTED || inquiry.peripheral == 0x1f {
@@ -217,6 +236,7 @@ impl Fabric for IscsiFabric {
         self.same_lun(path, &designators, &serial)?;
         let (tier, alua) = access_tier(&mut session, &designators)?;
         session.access_tier = tier;
+        session.alua_port = own_port(&designators);
         let (last, block_len) =
             scsi::capacity(&mut session).map_err(|e| missing(e, &mut session, path))?;
         let facts = LunFacts {
@@ -401,22 +421,51 @@ fn access_tier(
     let Ok(groups) = scsi::port_groups(session) else {
         return Ok((None, "not reported".into()));
     };
-    let own = designators
-        .iter()
-        .find(|d| d.kind == 4 && d.association == 1)
-        .and_then(|d| u16::from_str_radix(&d.value, 16).ok());
+    let own = own_port(designators);
     let Some(group) = own.and_then(|port| groups.iter().find(|g| g.ports.contains(&port))) else {
         return Ok((None, "this port is in no group".into()));
     };
-    let tier = match group.state {
+    Ok((
+        Some(tier_of(group.state)),
+        format!("{} (group {})", scsi::state_name(group.state), group.id),
+    ))
+}
+
+/// The relative target port ID the LUN's VPD 0x83 page gives for this port.
+fn own_port(designators: &[scsi::Designator]) -> Option<u16> {
+    designators
+        .iter()
+        .find(|d| d.kind == 4 && d.association == 1)
+        .and_then(|d| u16::from_str_radix(&d.value, 16).ok())
+}
+
+/// The lane tier of an ALUA access state.
+fn tier_of(state: u8) -> u8 {
+    match state {
         0x0 => lanes::TIER_OPTIMIZED,
         0x1 | 0x4 => lanes::TIER_NON_OPTIMIZED,
         _ => lanes::TIER_STANDBY,
-    };
-    Ok((
-        Some(tier),
-        format!("{} (group {})", scsi::state_name(group.state), group.id),
-    ))
+    }
+}
+
+/// How long asking a port for its ALUA state again may take, while the path is out of rotation: a target
+/// that does not answer in that time is taken down, and the paths' I/O is held up no longer.
+const ALUA_ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a request needs the 16-byte CDB: an LBA or an end past READ(10)'s 32 bits, or more blocks than
+/// its 16-bit count (SBC-4 5.16, 5.32; Linux's sd decides the same way).
+fn sixteen(io: Io) -> bool {
+    io.lba + u64::from(io.blocks) > u64::from(u32::MAX) || io.blocks > u32::from(u16::MAX)
+}
+
+/// The command's name, for messages.
+fn op_name(io: Io) -> &'static str {
+    match (io.write, sixteen(io)) {
+        (false, false) => "READ(10)",
+        (true, false) => "WRITE(10)",
+        (false, true) => "READ(16)",
+        (true, true) => "WRITE(16)",
+    }
 }
 
 impl Transport for Session {
@@ -433,19 +482,27 @@ impl Transport for Session {
     }
 
     fn check(&self, io: Io) -> Result<()> {
-        u32::try_from(io.lba).map_err(|_| "LBA beyond READ(10) range".to_string())?;
-        u16::try_from(io.blocks).map_err(|_| "transfer beyond READ(10) range".to_string())?;
+        // READ(16) and WRITE(16) reach every LBA and a 32-bit count of blocks: all the pool sends.
+        let _ = io;
         Ok(())
     }
 
     unsafe fn submit(&mut self, tag: usize, io: Io, buf: *mut u8, len: usize) -> Result<()> {
-        let cdb = scsi::block_cdb(
-            if io.write { 0x2a } else { 0x28 },
-            io.lba as u32,
-            io.blocks as u16,
-        );
+        let ten;
+        let long;
+        let cdb: &[u8] = if sixteen(io) {
+            long = scsi::block_cdb16(if io.write { 0x8a } else { 0x88 }, io.lba, io.blocks);
+            &long
+        } else {
+            ten = scsi::block_cdb(
+                if io.write { 0x2a } else { 0x28 },
+                io.lba as u32,
+                io.blocks as u16,
+            );
+            &ten
+        };
         // SAFETY: the caller keeps `buf` valid until `poll` returns this tag.
-        unsafe { Session::submit(self, &cdb, tag, buf, len, io.write) }
+        unsafe { Session::submit(self, cdb, tag, buf, len, io.write) }
     }
 
     fn poll(&mut self) -> Result<Done> {
@@ -467,7 +524,7 @@ impl Transport for Session {
     fn failure(&self, io: Io, done: &Done) -> String {
         let op = format!(
             "{} of {} block{} at LBA {}",
-            if io.write { "WRITE(10)" } else { "READ(10)" },
+            op_name(io),
             io.blocks,
             if io.blocks == 1 { "" } else { "s" },
             io.lba
@@ -476,7 +533,13 @@ impl Transport for Session {
     }
 
     fn unavailable(&self, done: &Done) -> String {
-        format!("ASC {:02x}/{:02x}", done.sense[12], done.sense[13])
+        let (_, asc, ascq) = super::cases::sense(&done.sense[..done.sense_len]);
+        let what = match ascq {
+            0x0a => "the port's ALUA state is changing",
+            0x0b => "the port is in standby",
+            _ => "the port is unavailable",
+        };
+        format!("NOT READY, ASC {asc:02x}/{ascq:02x}: {what}")
     }
 
     fn changed(&self, done: &Done) -> bool {
@@ -504,11 +567,68 @@ impl Transport for Session {
         // LOGICAL UNIT NOT SUPPORTED, MEDIUM NOT PRESENT.
         done.status == super::ops::CHECK_CONDITION && matches!(asc, 0x25 | 0x3a)
     }
+
+    fn heard(&self) -> Option<std::time::Instant> {
+        Some(Session::heard(self))
+    }
+
+    fn probe(&mut self) -> Result<bool> {
+        Session::probe(self).map(|()| true)
+    }
+
+    fn watch_idle(&self) -> bool {
+        true
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        Session::tick(self)
+    }
+
+    /// REPORT TARGET PORT GROUPS, for this port's group. A target that will not say now (a CHECK CONDITION
+    /// while it changes state) leaves the path standby, to be asked again; no ALUA, or a port in no group,
+    /// is None. Only the connection's failure is an error.
+    fn refresh_tier(&mut self) -> Result<Option<u8>> {
+        let Some(port) = self.alua_port.filter(|_| self.access_tier.is_some()) else {
+            return Ok(None);
+        };
+        self.set_command_limit(ALUA_ASK_LIMIT);
+        let answer = scsi::port_groups_answer(self);
+        self.set_command_limit(super::session::COMMAND_LIMIT);
+        Ok(match answer? {
+            Ok(groups) => groups
+                .iter()
+                .find(|g| g.ports.contains(&port))
+                .map(|g| tier_of(g.state)),
+            Err(_) => Some(lanes::TIER_STANDBY),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_past_read_10_goes_as_read_16() {
+        let io = |lba: u64, blocks: u32| Io {
+            write: false,
+            lba,
+            blocks,
+        };
+        assert_eq!(op_name(io(0, 8)), "READ(10)");
+        assert_eq!(op_name(io(u64::from(u32::MAX) - 8, 8)), "READ(10)");
+        // The end past 2^32, the start past it, more than 65535 blocks: 16 bytes.
+        assert_eq!(op_name(io(u64::from(u32::MAX) - 7, 8)), "READ(16)");
+        assert_eq!(op_name(io(1 << 40, 1)), "READ(16)");
+        assert_eq!(op_name(io(0, 65_536)), "READ(16)");
+        assert_eq!(
+            op_name(Io {
+                write: true,
+                ..io(1 << 33, 1)
+            }),
+            "WRITE(16)"
+        );
+    }
 
     #[test]
     fn a_changed_identity_is_said_in_words() {

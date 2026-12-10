@@ -40,7 +40,7 @@ impl Drop for Arena {
 /// target's, shared by its workers.
 enum Connection {
     Own(Box<crate::paths::MultiPool>),
-    Shared(crate::paths::Client),
+    Shared(Box<crate::paths::Client>),
 }
 
 pub struct Queue {
@@ -116,7 +116,12 @@ impl Queue {
         max_len: usize,
         timeout: f64,
     ) -> io::Result<Self> {
-        Self::over(Connection::Shared(client), depth, max_len, timeout)
+        Self::over(
+            Connection::Shared(Box::new(client)),
+            depth,
+            max_len,
+            timeout,
+        )
     }
 
     fn over(
@@ -151,6 +156,19 @@ impl Queue {
     pub fn arena_base(&self) -> *mut u8 {
         self.arena.as_ref().unwrap().ptr.as_ptr()
     }
+    /// Between batches, lets the worker's own paths do what they do between requests (`Pool::tend`); a
+    /// shared pool's thread does that itself.
+    pub fn tend(&mut self) {
+        if let Some(Connection::Own(pool)) = self.connection.as_mut() {
+            pool.tend();
+        }
+    }
+
+    /// Whether the queue runs over a connection (iSCSI or NVMe/TCP paths), not a file.
+    pub fn is_connection(&self) -> bool {
+        self.connection.is_some()
+    }
+
     /// The number of endpoints the queue's requests run over: 1 for a file or a single connection.
     pub fn endpoints(&self) -> usize {
         match &self.connection {
@@ -193,9 +211,14 @@ impl Queue {
             None => Ok(()),
         }
     }
-    /// The in-flight depth and per-request latency measured by the last streamed run.
+    /// The in-flight depth and per-request latency measured by the last streamed run: by the platform's
+    /// backend, or by the connection (the worker's own pool, or its end of a shared one).
     pub(crate) fn take_stream_stats(&mut self) -> Option<StreamStats> {
-        self.native.as_mut()?.take_stats()
+        match self.connection.as_mut() {
+            Some(Connection::Own(pool)) => pool.take_stats(),
+            Some(Connection::Shared(client)) => client.take_stats(),
+            None => self.native.as_mut()?.take_stats(),
+        }
     }
 
     /// Streams requests through the platform's asynchronous backend. See `AsyncIo::stream`.
@@ -233,7 +256,7 @@ impl Queue {
                 AsyncIo::stream(pool.as_mut(), ctx, next, prepare, complete)
             }
             (Some(Connection::Shared(client)), _) => {
-                AsyncIo::stream(client, ctx, next, prepare, complete)
+                AsyncIo::stream(client.as_mut(), ctx, next, prepare, complete)
             }
             (None, Some(native)) => AsyncIo::stream(native, ctx, next, prepare, complete),
             (None, None) => Err(Failure::from(io::Error::other("queue has no backend"))),
@@ -270,7 +293,9 @@ impl Queue {
         };
         match (self.connection.as_mut(), self.native.as_mut()) {
             (Some(Connection::Own(pool)), _) => AsyncIo::execute(pool.as_mut(), ctx, complete),
-            (Some(Connection::Shared(client)), _) => AsyncIo::execute(client, ctx, complete),
+            (Some(Connection::Shared(client)), _) => {
+                AsyncIo::execute(client.as_mut(), ctx, complete)
+            }
             (None, Some(native)) => AsyncIo::execute(native, ctx, complete),
             (None, None) => Err(Failure::from(io::Error::other("queue has no backend"))),
         }
@@ -279,7 +304,7 @@ impl Queue {
     pub fn close(&mut self) -> bool {
         // A shared pool's worker waits for whatever it still has in flight, here, before its buffers go.
         if let Some(Connection::Shared(client)) = self.connection.as_mut() {
-            client.close();
+            crate::paths::Client::close(client);
         }
         if self.connection.is_some() {
             return true;

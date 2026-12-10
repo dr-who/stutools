@@ -1,14 +1,14 @@
 //! A user-space iSCSI session: TCP connect, login, SCSI commands (reads with Data-In, writes with
 //! R2T and Data-Out), header and data digests when negotiated, NOP replies, and logout.
 
-use super::crc32c::crc32c;
+use super::crc32c::{crc32c, crc32c_append};
 use super::login::{LOGIN_ITT, Negotiated};
 use super::path::Path;
 use super::pdu::{self, BHS_LEN, NO_TTT};
 use crate::Result;
 use crate::paths::{Done, SENSE_CAPACITY};
 use std::{
-    io::{Read, Write},
+    io::{IoSlice, Read, Write},
     net::TcpStream,
     time::{Duration, Instant},
 };
@@ -16,7 +16,7 @@ use std::{
 /// How long a command may take before the answer is given up on, however many PDUs the target sends meanwhile
 /// (a target that keeps answering with NOP-In would otherwise hold the command forever): the Linux SCSI disk
 /// default, so a slow but working target (a large WRITE SAME, a cache flush) is not failed early.
-const COMMAND_LIMIT: Duration = Duration::from_secs(30);
+pub const COMMAND_LIMIT: Duration = Duration::from_secs(30);
 
 /// With no byte for this long in the middle of a PDU, the target has stopped sending it: a lost link, or an
 /// MTU mismatch that passes the header and drops the large data. Failing the path then, rather than after
@@ -64,6 +64,9 @@ pub enum TaskAnswer {
 /// Largest data segment the session accepts: the MaxRecvDataSegmentLength it offers, plus digest room.
 const RX_CAPACITY: usize = 262_144 + 64;
 
+/// How often a session with nothing in flight looks for what the target sent it unasked (`tick`).
+const IDLE_LOOK: Duration = Duration::from_millis(250);
+
 /// An established iSCSI session on one connection.
 pub struct Session {
     stream: TcpStream,
@@ -78,10 +81,24 @@ pub struct Session {
     deadline: Option<(Instant, Duration)>,
     /// The lane tier of this portal from its ALUA state, read when the session opened.
     pub access_tier: Option<u8>,
-    /// Reused for every outgoing PDU, so a command allocates nothing once warm.
+    /// Reused for every outgoing PDU's header, so a command allocates nothing once warm. Data goes from the
+    /// command's own buffer.
     tx: Vec<u8>,
-    /// Reused for every incoming data segment.
+    /// Every incoming data segment but read data, which lands in its command's buffer: made once at its
+    /// largest, so no PDU clears it, and `rx_len` long now.
     rx: Vec<u8>,
+    rx_len: usize,
+    /// The read timeout of the PDU being read, for the error when it stops.
+    in_force: Duration,
+    /// When the last PDU arrived, so the pool tells a slow LUN (the connection still carries the target's
+    /// answers) from a lost connection.
+    heard: Instant,
+    /// When the session last looked for PDUs while idle (`tick`).
+    looked: Instant,
+    /// How long a command run with `command_into` may wait for its answer.
+    command_limit: Duration,
+    /// The port's relative target port ID (VPD 0x83), to find its group when the ALUA state is asked again.
+    pub alua_port: Option<u16>,
     /// Sense data of the last command that returned CHECK CONDITION.
     sense: Vec<u8>,
     /// Commands sent and not yet finished, routed by task tag.
@@ -134,9 +151,15 @@ impl Session {
         Session {
             deadline: None,
             access_tier: None,
+            alua_port: None,
             stream,
-            tx: Vec::with_capacity(BHS_LEN + RX_CAPACITY + 16),
-            rx: Vec::with_capacity(RX_CAPACITY),
+            tx: Vec::with_capacity(BHS_LEN + 260 + 8),
+            rx: vec![0; RX_CAPACITY],
+            rx_len: 0,
+            in_force: MID_PDU_LIMIT,
+            heard: Instant::now(),
+            looked: Instant::now(),
+            command_limit: COMMAND_LIMIT,
             sense: Vec::with_capacity(256),
             inflight: Vec::with_capacity(MAX_INFLIGHT),
             last_received: 0,
@@ -157,30 +180,51 @@ impl Session {
         self.itt
     }
 
-    /// Records the sequence numbers a target PDU carries.
-    fn observe(&mut self, seq: pdu::Sequence) {
-        self.exp_stat_sn = seq.stat_sn.wrapping_add(1);
-        self.max_cmd_sn = seq.max_cmd_sn;
+    /// Records the sequence numbers a target PDU carries (RFC 7143 4.2.2.1). `status`: the PDU carries a
+    /// status, which advances StatSN (a SCSI or task management response, Data-In with status, the NOP-In
+    /// that answers a ping, an Async Message, a Reject). An R2T and an unasked NOP-In carry the next StatSN
+    /// without advancing it: acknowledging it would acknowledge a status not yet sent. MaxCmdSN only grows,
+    /// and a PDU whose MaxCmdSN is below its ExpCmdSN - 1 changes neither.
+    fn observe(&mut self, seq: pdu::Sequence, status: bool) {
+        if status {
+            self.exp_stat_sn = seq.stat_sn.wrapping_add(1);
+        }
+        let below = |a: u32, b: u32| (a.wrapping_sub(b) as i32) < 0;
+        if !below(seq.max_cmd_sn, seq.exp_cmd_sn.wrapping_sub(1))
+            && !below(seq.max_cmd_sn, self.max_cmd_sn)
+        {
+            self.max_cmd_sn = seq.max_cmd_sn;
+        }
+    }
+
+    /// The data segment of the last PDU read, but read data.
+    fn data(&self) -> &[u8] {
+        &self.rx[..self.rx_len]
     }
 
     /// Sends one PDU: the header, its digest, the data segment padded to 4 bytes, and the data digest
-    /// when negotiated. The digests cover the header, and the data with its padding.
+    /// when negotiated. The digests cover the header, and the data with its padding. The data goes from
+    /// where it is, in one gathered write with the header: no copy.
     fn frame(&mut self, header: &[u8], data: &[u8]) -> Result<()> {
         self.tx.clear();
         self.tx.extend_from_slice(header);
         if self.negotiated.header_digest {
             self.tx.extend_from_slice(&crc32c(header).to_le_bytes());
         }
-        if !data.is_empty() {
-            let start = self.tx.len();
-            self.tx.extend_from_slice(data);
-            self.tx.resize(start + pdu::padded(data.len()), 0);
-            if self.negotiated.data_digest {
-                let digest = crc32c(&self.tx[start..]);
-                self.tx.extend_from_slice(&digest.to_le_bytes());
-            }
+        let pad = pdu::padded(data.len()) - data.len();
+        let mut tail = [0u8; 8];
+        let mut tail_len = pad;
+        if !data.is_empty() && self.negotiated.data_digest {
+            let digest = crc32c_append(crc32c(data), &tail[..pad]);
+            tail[pad..pad + 4].copy_from_slice(&digest.to_le_bytes());
+            tail_len += 4;
         }
-        self.stream.write_all(&self.tx).map_err(|e| {
+        let mut parts = [
+            IoSlice::new(&self.tx),
+            IoSlice::new(data),
+            IoSlice::new(&tail[..tail_len]),
+        ];
+        write_all_gathered(&mut self.stream, &mut parts).map_err(|e| {
             use std::io::ErrorKind as K;
             match e.kind() {
                 K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted => {
@@ -195,14 +239,21 @@ impl Session {
         })
     }
 
-    /// Reads one PDU. Returns its header and leaves its data segment (without padding) in `self.rx`.
+    /// Reads one PDU. Returns its header and leaves its data segment (without padding) in `data()`.
     fn recv(&mut self) -> Result<[u8; BHS_LEN]> {
+        let bhs = self.recv_header()?;
+        self.recv_segment(&bhs)?;
+        Ok(bhs)
+    }
+
+    /// Reads one PDU's header (and its digest), waiting no longer than the command in progress has left.
+    fn recv_header(&mut self) -> Result<[u8; BHS_LEN]> {
         crate::watchdog::beat(&[]);
         // Each read waits no longer than the command in progress has left, so a silent target fails the
         // command within COMMAND_LIMIT rather than holding it.
         let (wait, limit) = match self.deadline {
             Some((d, limit)) => (d.saturating_duration_since(Instant::now()), limit),
-            None => (COMMAND_LIMIT, COMMAND_LIMIT),
+            None => (self.command_limit, self.command_limit),
         };
         if wait.is_zero() {
             return Err(no_answer(limit));
@@ -235,6 +286,7 @@ impl Session {
                 Err(e) => return Err(stalled("reading PDU header", &e, in_force)),
             }
         }
+        self.in_force = in_force;
         if self.negotiated.header_digest {
             let mut digest = [0u8; 4];
             self.stream
@@ -247,33 +299,65 @@ impl Session {
                 );
             }
         }
-        let len = pdu::data_len(&bhs);
+        self.heard = Instant::now();
+        Ok(bhs)
+    }
+
+    /// The length of the data segment `bhs` announces, padded, if the session takes one that long.
+    fn segment_len(bhs: &[u8; BHS_LEN]) -> Result<(usize, usize)> {
+        let len = pdu::data_len(bhs);
         let padded = pdu::padded(len);
         if padded > RX_CAPACITY {
             return Err(format!(
                 "target sent a {len}-byte data segment; this initiator accepts {RX_CAPACITY}"
             ));
         }
-        self.rx.clear();
-        self.rx.resize(padded, 0);
+        Ok((len, padded))
+    }
+
+    /// Reads the data segment of the PDU whose header `recv_header` read into `rx`, and checks its digest.
+    fn recv_segment(&mut self, bhs: &[u8; BHS_LEN]) -> Result<()> {
+        let (len, padded) = Self::segment_len(bhs)?;
+        self.rx_len = 0;
         if padded > 0 {
+            let in_force = self.in_force;
             self.stream
-                .read_exact(&mut self.rx)
+                .read_exact(&mut self.rx[..padded])
                 .map_err(|e| stalled("reading PDU data", &e, in_force))?;
             if self.negotiated.data_digest {
                 let mut digest = [0u8; 4];
                 self.stream
                     .read_exact(&mut digest)
                     .map_err(|e| stalled("reading data digest", &e, in_force))?;
-                if u32::from_le_bytes(digest) != crc32c(&self.rx) {
-                    return Err("a data digest (CRC32C) mismatch: the data was damaged between the target and \
-                                spit"
-                        .into());
+                if u32::from_le_bytes(digest) != crc32c(&self.rx[..padded]) {
+                    return Err(DATA_DIGEST_MISMATCH.into());
                 }
             }
         }
-        self.rx.truncate(len);
-        Ok(bhs)
+        self.rx_len = len;
+        Ok(())
+    }
+
+    /// Reads a Data-In PDU's data, `len` bytes, straight into `dest`, then its padding and digest: read data
+    /// is not copied again.
+    fn recv_into(&mut self, dest: &mut [u8], padded: usize) -> Result<()> {
+        let in_force = self.in_force;
+        self.stream
+            .read_exact(dest)
+            .map_err(|e| stalled("reading PDU data", &e, in_force))?;
+        let pad = padded - dest.len();
+        let digest = if self.negotiated.data_digest { 4 } else { 0 };
+        let mut tail = [0u8; 8];
+        self.stream
+            .read_exact(&mut tail[..pad + digest])
+            .map_err(|e| stalled("reading PDU data", &e, in_force))?;
+        if digest > 0 {
+            let want = u32::from_le_bytes([tail[pad], tail[pad + 1], tail[pad + 2], tail[pad + 3]]);
+            if want != crc32c_append(crc32c(dest), &tail[..pad]) {
+                return Err(DATA_DIGEST_MISMATCH.into());
+            }
+        }
+        Ok(())
     }
 
     /// Whether another command can be sent now: the in-flight limit is not reached and the target's
@@ -385,115 +469,123 @@ impl Session {
 
     /// Reads one PDU and handles it: Some when it finished a command.
     fn handle_one(&mut self) -> Result<Option<Done>> {
-        {
-            let bhs = self.recv()?;
-            let itt = pdu::be32(&bhs, 16);
-            let find = |s: &Self| {
-                s.inflight
-                    .iter()
-                    .position(|i| i.itt == itt)
-                    .ok_or_else(|| format!("PDU for task {itt}, which is not in flight"))
-            };
-            match bhs[0] & 0x3f {
-                pdu::DATA_IN => {
-                    let idx = find(self)?;
-                    let offset = pdu::be32(&bhs, 40) as usize;
-                    let len = self.rx.len();
-                    if bhs[1] & 0x01 != 0 {
-                        self.observe(pdu::sequence(&bhs));
-                    }
-                    let inf = &mut self.inflight[idx];
-                    if inf.write {
-                        return Err("Data-In for a write".into());
-                    }
-                    if offset != inf.received || offset + len > inf.len {
-                        return Err(format!(
-                            "Data-In at {offset} for {} of {} bytes",
-                            inf.received, inf.len
-                        ));
-                    }
-                    // SAFETY: `submit` guarantees `buf` holds `len` bytes, and offset + len is within them.
-                    unsafe { std::slice::from_raw_parts_mut(inf.buf.add(offset), len) }
-                        .copy_from_slice(&self.rx);
-                    inf.received += len;
-                    if bhs[1] & 0x01 != 0 {
-                        inf.status = Some(bhs[3]);
-                    }
-                    if bhs[1] & 0x80 != 0
-                        && let Some(status) = inf.status
-                    {
-                        let tag = inf.tag;
-                        self.last_received = inf.received;
-                        self.inflight.swap_remove(idx);
-                        return Ok(Some(Done {
-                            code: 0,
-                            tag,
-                            status,
-                            unavailable: false,
-                            sense: [0; SENSE_CAPACITY],
-                            sense_len: 0,
-                        }));
-                    }
+        let bhs = self.recv_header()?;
+        let itt = pdu::be32(&bhs, 16);
+        let find = |s: &Self| {
+            s.inflight
+                .iter()
+                .position(|i| i.itt == itt)
+                .ok_or_else(|| format!("PDU for task {itt}, which is not in flight"))
+        };
+        let opcode = bhs[0] & 0x3f;
+        if opcode != pdu::DATA_IN {
+            self.recv_segment(&bhs)?;
+        }
+        match opcode {
+            pdu::DATA_IN => {
+                let (len, padded) = Self::segment_len(&bhs)?;
+                let idx = find(self)?;
+                let offset = pdu::be32(&bhs, 40) as usize;
+                let (buf, write, received, total) = {
+                    let inf = &self.inflight[idx];
+                    (inf.buf, inf.write, inf.received, inf.len)
+                };
+                if write {
+                    return Err("Data-In for a write".into());
                 }
-                pdu::SCSI_RESPONSE => {
-                    let idx = find(self)?;
-                    if bhs[2] != 0 {
-                        return Err(format!(
-                            "target could not complete the command (response {:#x})",
-                            bhs[2]
-                        ));
-                    }
-                    self.observe(pdu::sequence(&bhs));
-                    let mut inf = self.inflight.swap_remove(idx);
+                if offset != received || offset + len > total {
+                    return Err(format!(
+                        "Data-In at {offset} for {received} of {total} bytes"
+                    ));
+                }
+                // SAFETY: `submit` guarantees `buf` holds `total` bytes, and offset + len is within them; the
+                // caller leaves them alone until the command finishes.
+                let dest = unsafe { std::slice::from_raw_parts_mut(buf.add(offset), len) };
+                self.recv_into(dest, padded)?;
+                if bhs[1] & 0x01 != 0 {
+                    self.observe(pdu::sequence(&bhs), true);
+                }
+                let inf = &mut self.inflight[idx];
+                inf.received += len;
+                if bhs[1] & 0x01 != 0 {
+                    inf.status = Some(bhs[3]);
+                }
+                if bhs[1] & 0x80 != 0
+                    && let Some(status) = inf.status
+                {
+                    let tag = inf.tag;
                     self.last_received = inf.received;
-                    if self.rx.len() >= 2 {
-                        let n = u16::from_be_bytes([self.rx[0], self.rx[1]]) as usize;
-                        let end = (2 + n).min(self.rx.len()).min(2 + SENSE_CAPACITY);
-                        inf.sense[..end - 2].copy_from_slice(&self.rx[2..end]);
-                        inf.sense_len = end - 2;
-                    }
-                    let unavailable = inf.sense_len >= 14
-                        && inf.sense[12] == 0x04
-                        && matches!(inf.sense[13], 0x0a..=0x0c);
+                    self.inflight.swap_remove(idx);
                     return Ok(Some(Done {
                         code: 0,
-                        tag: inf.tag,
-                        status: bhs[3],
-                        unavailable,
-                        sense: inf.sense,
-                        sense_len: inf.sense_len,
+                        tag,
+                        status,
+                        unavailable: false,
+                        sense: [0; SENSE_CAPACITY],
+                        sense_len: 0,
                     }));
                 }
-                pdu::R2T => {
-                    let idx = find(self)?;
-                    let r = pdu::decode_r2t(&bhs)?;
-                    self.observe(r.seq);
-                    let (buf, len, write) = {
-                        let inf = &self.inflight[idx];
-                        (inf.buf, inf.len, inf.write)
-                    };
-                    if !write {
-                        return Err("target asked for write data for a read command".into());
-                    }
-                    self.send_write(buf, len, &r)?;
-                }
-                pdu::NOP_IN => self.answer_nop(&bhs)?,
-                pdu::ASYNC_MESSAGE => {
-                    self.observe(pdu::sequence(&bhs));
-                    if let Some(why) = self.async_message(&bhs) {
-                        return Err(why);
-                    }
-                }
-                // RFC 7143 11.17: the target refuses a PDU it cannot take (reason 05h, command not
-                // supported; 09h, invalid PDU field). The command it carried is over.
-                pdu::REJECT => {
-                    self.observe(pdu::sequence(&bhs));
-                    let rejected = pdu::be32(&self.rx, 16);
-                    self.inflight.retain(|i| i.itt != rejected);
-                    return Err(format!("{REJECTED} {:#04x}", bhs[2]));
-                }
-                other => return Err(format!("unexpected PDU opcode {other:#x}")),
             }
+            pdu::SCSI_RESPONSE => {
+                let idx = find(self)?;
+                if bhs[2] != 0 {
+                    return Err(format!(
+                        "target could not complete the command (response {:#x})",
+                        bhs[2]
+                    ));
+                }
+                self.observe(pdu::sequence(&bhs), true);
+                let mut inf = self.inflight.swap_remove(idx);
+                self.last_received = inf.received;
+                let data = &self.rx[..self.rx_len];
+                if data.len() >= 2 {
+                    let n = u16::from_be_bytes([data[0], data[1]]) as usize;
+                    let end = (2 + n).min(data.len()).min(2 + SENSE_CAPACITY);
+                    inf.sense[..end - 2].copy_from_slice(&data[2..end]);
+                    inf.sense_len = end - 2;
+                }
+                return Ok(Some(Done {
+                    code: 0,
+                    tag: inf.tag,
+                    status: bhs[3],
+                    unavailable: bhs[3] == CHECK_CONDITION
+                        && unavailable(&inf.sense[..inf.sense_len]),
+                    sense: inf.sense,
+                    sense_len: inf.sense_len,
+                }));
+            }
+            pdu::R2T => {
+                let idx = find(self)?;
+                let r = pdu::decode_r2t(&bhs)?;
+                self.observe(r.seq, false);
+                let (buf, len, write) = {
+                    let inf = &self.inflight[idx];
+                    (inf.buf, inf.len, inf.write)
+                };
+                if !write {
+                    return Err("target asked for write data for a read command".into());
+                }
+                self.send_write(buf, len, &r)?;
+            }
+            pdu::NOP_IN => self.answer_nop(&bhs)?,
+            pdu::ASYNC_MESSAGE => {
+                self.observe(pdu::sequence(&bhs), true);
+                if let Some(why) = self.async_message(&bhs) {
+                    return Err(why);
+                }
+            }
+            // RFC 7143 11.17: the target refuses a PDU it cannot take (reason 05h, command not
+            // supported; 09h, invalid PDU field). The command it carried is over. Its data is the header
+            // refused; a target that sends less names no command.
+            pdu::REJECT => {
+                self.observe(pdu::sequence(&bhs), true);
+                if let Some(refused) = self.data().get(16..20) {
+                    let rejected = pdu::be32(refused, 0);
+                    self.inflight.retain(|i| i.itt != rejected);
+                }
+                return Err(format!("{REJECTED} {:#04x}", bhs[2]));
+            }
+            other => return Err(format!("unexpected PDU opcode {other:#x}")),
         }
         Ok(None)
     }
@@ -548,7 +640,7 @@ impl Session {
             None => (read.as_mut_ptr(), read.len()),
         };
         // SAFETY: `buf` and `len` describe `read` or `write`, which live until the wait below returns.
-        let deadline = (Instant::now() + COMMAND_LIMIT, COMMAND_LIMIT);
+        let deadline = (Instant::now() + self.command_limit, self.command_limit);
         self.deadline = Some(deadline);
         let result = unsafe { self.submit(cdb, 0, buf, len, write.is_some()) }.and_then(|()| {
             loop {
@@ -585,12 +677,66 @@ impl Session {
     /// sequence numbers.
     fn answer_nop(&mut self, bhs: &[u8; BHS_LEN]) -> Result<()> {
         let n = pdu::decode_nop_in(bhs)?;
-        self.observe(n.seq);
+        // A NOP-In under the session's own task tag answers its ping, a status; one the target sends
+        // unasked (task tag 0xffffffff) does not advance StatSN (RFC 7143 11.19).
+        self.observe(n.seq, n.itt != NO_TTT);
         if n.ttt != NO_TTT {
             let reply = pdu::nop_out(0, NO_TTT, n.ttt, self.cmd_sn, self.exp_stat_sn);
             self.frame(&reply, &[])?;
         }
         Ok(())
+    }
+
+    /// Sends a ping the target answers at once, whatever its storage is doing: an immediate NOP-Out, which
+    /// a closed command window does not hold back (RFC 7143 11.18). Its answer is handled as any NOP-In,
+    /// and carries the target's command window. Returns at once: `heard` says when the answer came.
+    pub fn probe(&mut self) -> Result<()> {
+        let itt = self.next_itt();
+        let header = pdu::nop_out(0, itt, NO_TTT, self.cmd_sn, self.exp_stat_sn);
+        self.frame(&header, &[])
+    }
+
+    /// When the last PDU from the target arrived.
+    pub fn heard(&self) -> Instant {
+        self.heard
+    }
+
+    /// How long a command run with `command_into` (the SCSI commands of `scsi`) may wait for its answer.
+    pub fn set_command_limit(&mut self, limit: Duration) {
+        self.command_limit = limit;
+    }
+
+    /// With nothing in flight, a pool waits on no PDU of this session, so the target's ping (a NOP-In that
+    /// asks for an answer) or an Async Message would lie unread until the next command, and a target whose
+    /// ping goes unanswered drops the session. Every IDLE_LOOK, reads and handles whatever the target sent.
+    pub fn tick(&mut self) -> Result<()> {
+        if !self.inflight.is_empty() || self.looked.elapsed() < IDLE_LOOK {
+            return Ok(());
+        }
+        self.looked = Instant::now();
+        while self.has_data()? {
+            if self.handle_one()?.is_some() {
+                return Err("a command finished that was not in flight".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a PDU has begun to arrive, without waiting.
+    fn has_data(&self) -> Result<bool> {
+        use std::io::ErrorKind as K;
+        let idle = |e: std::io::Error| format!("{TARGET_CLOSED} (while idle: {e})");
+        self.stream.set_nonblocking(true).map_err(idle)?;
+        let peeked = self.stream.peek(&mut [0u8; 1]);
+        self.stream.set_nonblocking(false).map_err(idle)?;
+        match peeked {
+            Ok(0) => Err(format!(
+                "{TARGET_CLOSED} (while idle: the connection ended)"
+            )),
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), K::WouldBlock | K::Interrupted) => Ok(false),
+            Err(e) => Err(idle(e)),
+        }
     }
 
     /// Sends a task management function for the session's logical unit and waits for the answer. `referenced` is the task
@@ -626,7 +772,7 @@ impl Session {
             let bhs = self.recv()?;
             match bhs[0] & 0x3f {
                 pdu::TASK_MANAGEMENT_RESPONSE if pdu::be32(&bhs, 16) == itt => {
-                    self.observe(pdu::sequence(&bhs));
+                    self.observe(pdu::sequence(&bhs), true);
                     return Ok(TaskAnswer::Response(bhs[2]));
                 }
                 pdu::REJECT => return Ok(TaskAnswer::Rejected(bhs[2])),
@@ -673,8 +819,8 @@ impl Session {
                 return Err(format!("unexpected PDU opcode {:#x}", bhs[0] & 0x3f));
             }
             if pdu::be32(&bhs, 16) == itt {
-                self.observe(pdu::sequence(&bhs));
-                return Ok(self.rx.clone());
+                self.observe(pdu::sequence(&bhs), true);
+                return Ok(self.data().to_vec());
             }
             self.answer_nop(&bhs)?;
         }
@@ -688,11 +834,11 @@ impl Session {
         let (time2wait, time2retain) = (parameter(40), parameter(42));
         Some(match bhs[36] {
             0 => {
-                let len = self
-                    .rx
+                let data = self.data();
+                let len = data
                     .get(..2)
                     .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as usize);
-                let sense = self.rx.get(2..2 + len).unwrap_or(&[]);
+                let sense = data.get(2..2 + len).unwrap_or(&[]);
                 format!(
                     "the target sent a SCSI asynchronous event ({}; iSCSI Async Message, event 0): the \
                      device may have changed",
@@ -742,6 +888,38 @@ impl Session {
         let response = self.recv()?;
         pdu::check_logout_response(&response)
     }
+}
+
+/// What a data digest that does not match says.
+const DATA_DIGEST_MISMATCH: &str =
+    "a data digest (CRC32C) mismatch: the data was damaged between the target and spit";
+
+/// Whether sense data says the port cannot take I/O now: NOT READY, ASYMMETRIC ACCESS STATE TRANSITION,
+/// TARGET PORT IN STANDBY STATE or TARGET PORT IN UNAVAILABLE STATE (ASC 04/0A to 04/0C), in fixed or
+/// descriptor format (a target with D_SENSE set).
+pub fn unavailable(sense: &[u8]) -> bool {
+    let (_, asc, ascq) = super::cases::sense(sense);
+    asc == 0x04 && matches!(ascq, 0x0a..=0x0c)
+}
+
+/// SCSI status CHECK CONDITION.
+const CHECK_CONDITION: u8 = 0x02;
+
+/// Writes every byte of `parts`, as one gathered write where the socket takes it all.
+fn write_all_gathered(
+    stream: &mut TcpStream,
+    mut parts: &mut [IoSlice<'_>],
+) -> std::io::Result<()> {
+    IoSlice::advance_slices(&mut parts, 0);
+    while !parts.is_empty() {
+        match stream.write_vectored(parts) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut parts, n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// How the reason starts when the target asked spit to log out.
@@ -820,6 +998,239 @@ mod tests {
         ]);
         let (e, _) = after_async(0, &sense);
         assert!(e.contains("capacity data has changed"), "{e}");
+    }
+
+    /// A session over loopback with `digests` (header and data), its target's end, and the sequence
+    /// numbers 1 (CmdSN), 1 (ExpStatSN), 64 (MaxCmdSN).
+    fn pair(digests: bool) -> (Session, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (target, _) = listener.accept().unwrap();
+        target
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let negotiated = super::super::login::Negotiated {
+            max_recv: 8192,
+            own_max_recv: 8192,
+            header_digest: digests,
+            data_digest: digests,
+            ..Default::default()
+        };
+        (Session::established(stream, negotiated, 1, 1, 64), target)
+    }
+
+    /// A target PDU: header `bhs` with `data`, framed as the session negotiated.
+    fn framed(bhs: &mut [u8; BHS_LEN], data: &[u8], digests: bool) -> Vec<u8> {
+        bhs[5..8].copy_from_slice(&(data.len() as u32).to_be_bytes()[1..]);
+        let mut out = bhs.to_vec();
+        if digests {
+            out.extend(crc32c(bhs).to_le_bytes());
+        }
+        if !data.is_empty() {
+            let mut padded = data.to_vec();
+            padded.resize(data.len().div_ceil(4) * 4, 0);
+            out.extend(&padded);
+            if digests {
+                out.extend(crc32c(&padded).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// A header with an opcode, task tag and the sequence numbers StatSN, ExpCmdSN, MaxCmdSN.
+    fn header(opcode: u8, itt: u32, seq: [u32; 3]) -> [u8; BHS_LEN] {
+        let mut bhs = [0u8; BHS_LEN];
+        bhs[0] = opcode;
+        bhs[1] = 0x80;
+        bhs[16..20].copy_from_slice(&itt.to_be_bytes());
+        bhs[20..24].copy_from_slice(&NO_TTT.to_be_bytes());
+        for (i, n) in seq.into_iter().enumerate() {
+            bhs[24 + 4 * i..28 + 4 * i].copy_from_slice(&n.to_be_bytes());
+        }
+        bhs
+    }
+
+    fn read_bhs(target: &mut std::net::TcpStream, digests: bool) -> [u8; BHS_LEN] {
+        use std::io::Read;
+        let mut bhs = [0u8; BHS_LEN];
+        target.read_exact(&mut bhs).unwrap();
+        if digests {
+            let mut d = [0u8; 4];
+            target.read_exact(&mut d).unwrap();
+            assert_eq!(u32::from_le_bytes(d), crc32c(&bhs));
+        }
+        bhs
+    }
+
+    #[test]
+    fn statsn_advances_on_a_status_and_maxcmdsn_only_grows() {
+        let (mut s, _target) = pair(false);
+        let seq = |stat_sn, exp_cmd_sn, max_cmd_sn| pdu::Sequence {
+            stat_sn,
+            exp_cmd_sn,
+            max_cmd_sn,
+        };
+        // An R2T or an unasked NOP-In carries the next StatSN without advancing it.
+        s.observe(seq(5, 1, 70), false);
+        assert_eq!((s.exp_stat_sn, s.max_cmd_sn), (1, 70));
+        s.observe(seq(5, 1, 70), true);
+        assert_eq!(s.exp_stat_sn, 6);
+        // A lower MaxCmdSN is ignored; one below ExpCmdSN - 1 is ignored too.
+        s.observe(seq(6, 1, 66), true);
+        assert_eq!(s.max_cmd_sn, 70);
+        s.observe(seq(7, 90, 80), true);
+        assert_eq!((s.exp_stat_sn, s.max_cmd_sn), (8, 70));
+        // Across the wrap.
+        s.max_cmd_sn = u32::MAX - 1;
+        s.observe(seq(8, u32::MAX - 5, 3), true);
+        assert_eq!(s.max_cmd_sn, 3);
+    }
+
+    #[test]
+    fn a_reject_without_the_refused_header_fails_the_command_not_the_process() {
+        use std::io::Write;
+        let (mut s, mut target) = pair(false);
+        let t = std::thread::spawn(move || {
+            read_bhs(&mut target, false);
+            let mut bhs = header(pdu::REJECT, NO_TTT, [1, 2, 64]);
+            bhs[2] = 0x09;
+            target.write_all(&framed(&mut bhs, &[], false)).unwrap();
+            target
+        });
+        let e = s
+            .command_into(
+                &super::super::scsi::block_cdb(0x28, 0, 1),
+                &mut [0; 512],
+                None,
+            )
+            .unwrap_err();
+        assert!(e.starts_with(REJECTED) && e.ends_with("0x09"), "{e}");
+        drop(t.join().unwrap());
+    }
+
+    #[test]
+    fn an_idle_session_answers_the_targets_ping() {
+        use std::io::Write;
+        let (mut s, mut target) = pair(true);
+        // Unasked: task tag 0xffffffff, and a target transfer tag that asks for an answer.
+        let mut nop = header(pdu::NOP_IN, NO_TTT, [9, 1, 80]);
+        nop[20..24].copy_from_slice(&0x1234u32.to_be_bytes());
+        target.write_all(&framed(&mut nop, &[], true)).unwrap();
+        s.looked = Instant::now() - IDLE_LOOK;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.max_cmd_sn != 80 && Instant::now() < deadline {
+            s.tick().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            s.looked = Instant::now() - IDLE_LOOK;
+        }
+        let answer = read_bhs(&mut target, true);
+        assert_eq!(answer[0] & 0x3f, pdu::NOP_OUT);
+        assert_eq!(pdu::be32(&answer, 20), 0x1234);
+        // It did not acknowledge a status the target never sent.
+        assert_eq!(pdu::be32(&answer, 28), 1);
+        assert_eq!(s.max_cmd_sn, 80);
+        // A target that closes an idle connection is seen at the next look.
+        drop(target);
+        s.looked = Instant::now() - IDLE_LOOK;
+        let e = loop {
+            match s.tick() {
+                Err(e) => break e,
+                Ok(()) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    s.looked = Instant::now() - IDLE_LOOK;
+                }
+            }
+        };
+        assert!(e.starts_with(TARGET_CLOSED), "{e}");
+    }
+
+    #[test]
+    fn a_port_that_cannot_take_io_is_seen_in_either_sense_format() {
+        let mut fixed = [0u8; 18];
+        fixed[0] = 0x70;
+        fixed[2] = 0x02;
+        fixed[12] = 0x04;
+        fixed[13] = 0x0a;
+        assert!(unavailable(&fixed));
+        assert!(unavailable(&[0x72, 0x02, 0x04, 0x0b, 0, 0, 0, 0]));
+        assert!(!unavailable(&[0x72, 0x02, 0x04, 0x01, 0, 0, 0, 0]));
+        // Fixed-format offsets read from descriptor sense would see nothing here.
+        assert!(!unavailable(&[0x72, 0x06, 0x29, 0x00, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn read_data_lands_in_its_buffer_and_a_damaged_digest_is_caught() {
+        use std::io::Write;
+        for damaged in [false, true] {
+            let (mut s, mut target) = pair(true);
+            let t = std::thread::spawn(move || {
+                let command = read_bhs(&mut target, true);
+                let itt = pdu::be32(&command, 16);
+                // Six bytes in two Data-In PDUs, the second with status: padding and digests on each.
+                let mut first = header(pdu::DATA_IN, itt, [0, 2, 64]);
+                first[1] = 0;
+                let mut out = framed(&mut first, b"spi", true);
+                let mut last = header(pdu::DATA_IN, itt, [1, 2, 64]);
+                last[1] = 0x81;
+                last[40..44].copy_from_slice(&3u32.to_be_bytes());
+                let mut tail = framed(&mut last, b"t!!", true);
+                if damaged {
+                    let at = tail.len() - 6;
+                    tail[at] ^= 1;
+                }
+                out.extend(tail);
+                target.write_all(&out).unwrap();
+                target
+            });
+            let mut buf = [0u8; 6];
+            let got = s.command_into(&super::super::scsi::block_cdb(0x28, 0, 1), &mut buf, None);
+            if damaged {
+                assert!(got.unwrap_err().contains("data digest (CRC32C) mismatch"));
+            } else {
+                assert_eq!(got.unwrap(), 0);
+                assert_eq!(&buf, b"spit!!");
+                assert_eq!(s.exp_stat_sn, 2);
+            }
+            drop(t.join().unwrap());
+        }
+    }
+
+    #[test]
+    fn write_data_goes_with_its_padding_and_digest_and_an_r2t_acknowledges_nothing() {
+        use std::io::{Read, Write};
+        let (mut s, mut target) = pair(true);
+        let t = std::thread::spawn(move || {
+            let command = read_bhs(&mut target, true);
+            let itt = pdu::be32(&command, 16);
+            // The R2T carries StatSN 1, the next status, which it does not advance.
+            let mut r2t = header(pdu::R2T, itt, [1, 2, 64]);
+            r2t[20..24].copy_from_slice(&7u32.to_be_bytes());
+            r2t[44..48].copy_from_slice(&6u32.to_be_bytes());
+            target.write_all(&framed(&mut r2t, &[], true)).unwrap();
+            let out = read_bhs(&mut target, true);
+            let mut data = [0u8; 8];
+            target.read_exact(&mut data).unwrap();
+            let mut digest = [0u8; 4];
+            target.read_exact(&mut digest).unwrap();
+            let mut status = header(pdu::SCSI_RESPONSE, itt, [1, 2, 64]);
+            target.write_all(&framed(&mut status, &[], true)).unwrap();
+            (out, data, u32::from_le_bytes(digest), target)
+        });
+        let status = s
+            .command_into(
+                &super::super::scsi::block_cdb(0x2a, 0, 1),
+                &mut [],
+                Some(b"spit!!"),
+            )
+            .unwrap();
+        let (out, data, digest, _target) = t.join().unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(out[0] & 0x3f, pdu::DATA_OUT);
+        assert_eq!(pdu::be32(&out, 28), 1, "Data-Out's ExpStatSN");
+        assert_eq!(pdu::data_len(&out), 6);
+        assert_eq!(&data, b"spit!!\0\0");
+        assert_eq!(digest, crc32c(&data));
+        assert_eq!(s.exp_stat_sn, 2);
     }
 
     /// Live test: needs a target that accepts AuthMethod=None for this initiator.

@@ -35,7 +35,8 @@ const READ_CAPACITY_16_CDB: [u8; 16] = [
 fn command(s: &mut impl Commands, cdb: &[u8], read: u32) -> Result<Outcome> {
     for _ in 0..5 {
         let o = s.command(cdb, read, None)?;
-        let unit_attention = o.status == 0x02 && o.sense.get(2).is_some_and(|k| k & 0x0f == 0x06);
+        // Fixed or descriptor sense: a target with D_SENSE set answers in the second.
+        let unit_attention = o.status == 0x02 && super::cases::sense(&o.sense).0 == UNIT_ATTENTION;
         if !unit_attention {
             return Ok(o);
         }
@@ -355,6 +356,12 @@ pub struct PortGroup {
 
 /// REPORT TARGET PORT GROUPS: the ALUA groups this LUN is in, with their access states.
 pub fn port_groups(s: &mut impl Commands) -> Result<Vec<PortGroup>> {
+    port_groups_answer(s)?
+}
+
+/// REPORT TARGET PORT GROUPS, with the connection's error (Err) told from the target's answer: its groups,
+/// or why it would not say.
+pub fn port_groups_answer(s: &mut impl Commands) -> Result<Result<Vec<PortGroup>>> {
     let cdb = [
         MAINTENANCE_IN,
         REPORT_TARGET_PORT_GROUPS,
@@ -369,8 +376,14 @@ pub fn port_groups(s: &mut impl Commands) -> Result<Vec<PortGroup>> {
         0,
         0,
     ];
-    let o = command(s, &cdb, 1024)?;
-    check("REPORT TARGET PORT GROUPS", &o)?;
+    let o = match command(s, &cdb, 1024) {
+        Ok(o) => o,
+        Err(e) if e.contains("kept reporting UNIT ATTENTION") => return Ok(Err(e)),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = check("REPORT TARGET PORT GROUPS", &o) {
+        return Ok(Err(e));
+    }
     let d = &o.data;
     let total = be32(d, 0).unwrap_or(0) as usize;
     let mut groups = Vec::new();
@@ -388,7 +401,7 @@ pub fn port_groups(s: &mut impl Commands) -> Result<Vec<PortGroup>> {
         });
         i += 8 + 4 * count;
     }
-    Ok(groups)
+    Ok(Ok(groups))
 }
 
 #[cfg(test)]

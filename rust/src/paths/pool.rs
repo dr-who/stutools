@@ -23,11 +23,24 @@ const RECONNECT_AFTER: Duration = Duration::from_secs(3);
 const RECONNECT_POLL: Duration = Duration::from_millis(20);
 /// How long a wait on busy paths may last while a path is down: how soon a path back is taken up.
 const PENDING_WAKE: Duration = Duration::from_millis(250);
-/// How long a command may wait on a path before the pool takes that path down and re-sends its commands
-/// on another path. Applies only while another usable path exists, so a single path is never dropped for
-/// being slow. A silently dropped path otherwise holds its commands for the whole session timeout while
-/// the shared queue depth fills up behind them.
+/// How long a command may wait on a path before the pool asks whether the path is still there. Applies only
+/// while another usable path exists, so a single path is never dropped for being slow. A path that has
+/// carried nothing for this long is pinged (`Transport::probe`): one that answers is slow, not lost, and its
+/// commands wait COMMAND_TIMEOUT; one that does not, within PROBE_WAIT, is taken down and its commands
+/// re-sent elsewhere. A silently dropped path otherwise holds its commands for the whole session timeout
+/// while the shared queue depth fills up behind them.
 const FAILOVER_AFTER: Duration = Duration::from_secs(3);
+/// How long a ping may go unanswered before its path counts as lost.
+const PROBE_WAIT: Duration = Duration::from_secs(3);
+/// How often a path that cannot take I/O (standby, unavailable, transitioning) is asked its ALUA state.
+const ALUA_RECHECK: Duration = Duration::from_secs(1);
+/// How long the writes in flight on a path that dropped wait for it to log in again before they go to
+/// another path anyway. The target may still run them: re-sent at once, a stale copy could land after a
+/// newer write to the same blocks. A login with the session's ISID reinstates the session, which ends the
+/// old session's commands first (RFC 7143 6.3.5).
+const WRITE_HOLD: Duration = Duration::from_secs(30);
+/// How long the pool waits at a time for a target to open its command window, with nothing in flight.
+const WINDOW_WAIT: Duration = Duration::from_millis(100);
 /// How long a command may wait when no other path can take it over: the Linux SCSI disk and NVMe I/O default.
 /// The path is then taken down; it reconnects and the command is sent again.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -264,6 +277,27 @@ pub trait Transport {
         let _ = done;
         false
     }
+    /// When the path last heard from the target: any PDU. None: the transport does not say, and a late
+    /// command on it is failed over after FAILOVER_AFTER whatever the connection is doing.
+    fn heard(&self) -> Option<Instant> {
+        None
+    }
+    /// Sends a ping the target answers at once whatever its storage is doing (an iSCSI NOP-Out), so `heard`
+    /// tells a slow LUN from a lost connection; its answer also carries the target's command window. False:
+    /// the transport has no such ping.
+    fn probe(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Whether the pool reads this path's socket while it has nothing in flight: an iSCSI target pings an
+    /// idle connection, and drops it when the ping goes unanswered.
+    fn watch_idle(&self) -> bool {
+        false
+    }
+    /// The path's tier now, asked of the target while the path cannot take I/O (its ALUA state). None: the
+    /// target does not say, and the path is tried with I/O again. Err: the connection failed.
+    fn refresh_tier(&mut self) -> Result<Option<u8>> {
+        Ok(None)
+    }
 }
 
 /// How a transport opens a path. `Path` names one target path; `Session` is what it opens.
@@ -378,6 +412,27 @@ pub struct Pool<F: Fabric> {
     said_failure: Vec<Option<(String, Instant)>>,
     /// Per path: since when its logins find the target or LUN missing (`GONE_LIMIT`).
     gone_since: Vec<Option<Instant>>,
+    /// Per path that cannot take I/O now (ALUA standby, unavailable or transitioning): when to ask its
+    /// state again.
+    alua_at: Vec<Option<Instant>>,
+    /// Per path: when it was last pinged, to tell a slow LUN from a lost connection or to reopen a closed
+    /// command window.
+    probed_at: Vec<Option<Instant>>,
+    /// Per slot: a write that was in flight on a path that dropped, held until the path logs in again or
+    /// WRITE_HOLD passes; per path, since when it holds any; and how many there are.
+    slot_parked: Vec<bool>,
+    parked_since: Vec<Option<Instant>>,
+    parked: usize,
+    /// Slots whose requests wait for an overlapping request of their worker to finish, oldest first. A
+    /// worker with one waiting sends nothing newer until it goes, so its requests keep their order; other
+    /// workers sharing the pool go on. Per worker, how many wait; and a worker's mark for one look.
+    blocked: Vec<usize>,
+    worker_blocked: Vec<usize>,
+    seen: Vec<bool>,
+    /// Whether a blocked request may have become free to go since the blocked list was last looked at.
+    blocked_changed: bool,
+    /// Since when no path has had room for a request, with nothing in flight: closed command windows.
+    window_since: Option<Instant>,
     lanes: Lanes,
     geometry: Geometry,
 }
@@ -479,6 +534,14 @@ impl<F: Fabric> Pool<F> {
                 ..PathStats::default()
             })
             .collect();
+        // A standby port is asked its state again from time to time: it may take I/O later.
+        let alua_at = tiers
+            .iter()
+            .map(|t| {
+                t.filter(|&t| t >= super::lanes::TIER_STANDBY)
+                    .map(|_| Instant::now() + ALUA_RECHECK)
+            })
+            .collect();
         for (path, tier) in tiers.into_iter().enumerate() {
             lanes.set_tier(path, tier.unwrap_or(super::lanes::TIER_OPTIMIZED));
         }
@@ -520,6 +583,16 @@ impl<F: Fabric> Pool<F> {
             dropped_at: vec![None; paths.len()],
             said_failure: vec![None; paths.len()],
             gone_since: vec![None; paths.len()],
+            alua_at,
+            probed_at: vec![None; paths.len()],
+            slot_parked: Vec::new(),
+            parked_since: vec![None; paths.len()],
+            parked: 0,
+            blocked: Vec::new(),
+            worker_blocked: vec![0],
+            seen: vec![false],
+            blocked_changed: false,
+            window_since: None,
             geometry,
             fabric: Arc::new(fabric),
         })
@@ -664,7 +737,7 @@ impl<F: Fabric> Pool<F> {
     /// Reads the same blocks through every path and compares them, before any I/O, so paths that report
     /// one LUN but reach different storage (a server that reuses another's target names and IDs) stop the
     /// run. A block that differs is read again, in case another host wrote it meanwhile. A path that cannot
-    /// read a block now (standby, a UNIT ATTENTION, a bad sector, beyond READ(10)) is left out of that
+    /// read a block now (standby, a UNIT ATTENTION, a bad sector) is left out of that
     /// block; a path whose connection fails is taken down and logs in again, as in the run. Returns what it
     /// compared, for the line spit prints.
     pub fn compare_paths(&mut self) -> Result<String> {
@@ -742,9 +815,7 @@ impl<F: Fabric> Pool<F> {
             lbas.len(),
             paths_read.len(),
             if missed > 0 {
-                format!(
-                    " ({missed} could not be read through two: beyond READ(10), standby, or an error)"
-                )
+                format!(" ({missed} could not be read through two: standby, or an error)")
             } else {
                 String::new()
             },
@@ -794,6 +865,10 @@ impl<F: Fabric> Pool<F> {
         self.slot_path = vec![0; depth];
         self.slot_dumped = vec![false; depth];
         self.slot_inflight = vec![false; depth];
+        self.slot_parked = vec![false; depth];
+        self.blocked = Vec::with_capacity(depth);
+        self.worker_blocked = vec![0; depths.len()];
+        self.seen = vec![false; depths.len()];
         self.owner_of = Vec::with_capacity(depth);
         self.owned = Vec::with_capacity(depths.len());
         for (worker, &n) in depths.iter().enumerate() {
@@ -823,41 +898,70 @@ impl<F: Fabric> Pool<F> {
             })
     }
 
-    /// Takes a path down after its connection dropped. Its commands in flight go back on the retry list,
-    /// and the path reconnects after `RECONNECT_AFTER`.
+    /// Takes a path down after its connection dropped. Its reads in flight go back on the retry list, its
+    /// writes wait for it to log in again (`take_down`), and the path reconnects after `RECONNECT_AFTER`.
     fn disconnect(&mut self, path: usize, why: &str) {
         // Taking a path down is failover bookkeeping, not I/O: its allocations are not the hot path.
         crate::allocation::untracked(|| {
-            let moved = (0..self.slot_inflight.len())
-                .filter(|&s| self.slot_inflight[s] && self.slot_path[s] == path)
+            let on_path = |s: &usize| self.slot_inflight[*s] && self.slot_path[*s] == path;
+            let writes = (0..self.slot_inflight.len())
+                .filter(|s| on_path(s) && self.slot_req[*s].write)
                 .count();
+            let reads = (0..self.slot_inflight.len()).filter(on_path).count() - writes;
             self.last_error = Some(format!("{}: {why}", self.labels[path]));
             self.dropped_at[path] = Some(Instant::now());
             self.take_down(path);
-            let others = self.lanes.usable_count();
+            let others = self.lanes.usable_count() > 0;
             if !first_to_say("dropped", &self.labels[path]) {
                 return;
             }
+            let count =
+                |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+            let mut fate = Vec::new();
+            if reads > 0 {
+                fate.push(format!(
+                    "its {} in flight {}",
+                    count(reads, "read"),
+                    if others {
+                        "go to the other paths"
+                    } else {
+                        "wait for a path"
+                    }
+                ));
+            }
+            if writes > 0 {
+                fate.push(format!(
+                    "its {} in flight wait for it to log in again, which ends them at the target, \
+                     for up to {} s, so no stale copy lands after a newer write",
+                    count(writes, "write"),
+                    WRITE_HOLD.as_secs()
+                ));
+            }
+            let fate = if fate.is_empty() {
+                "Nothing was in flight on it".to_string()
+            } else {
+                let fate = fate.join("; ");
+                fate[..1].to_uppercase() + &fate[1..]
+            };
             eprintln!(
-                "*warning* {} dropped: {why}. {}; spit logs in again in {} s and checks the LUN (ID, \
+                "*warning* {} dropped: {why}. {fate}; spit logs in again in {} s and checks the LUN (ID, \
                  serial, size) before it sends this path more I/O",
                 self.labels[path],
-                match (moved, others > 0) {
-                    (0, _) => "Nothing was in flight on it".to_string(),
-                    (1, true) => "Its 1 command in flight goes to the other paths".into(),
-                    (1, false) => "Its 1 command in flight waits for a path".into(),
-                    (n, true) => format!("Its {n} commands in flight go to the other paths"),
-                    (n, false) => format!("Its {n} commands in flight wait for a path"),
-                },
                 RECONNECT_AFTER.as_secs()
             );
         });
     }
 
+    /// Takes a path down. Its reads in flight go back on the retry list. Its writes are parked: the target
+    /// may still run them, and one re-sent at once on another path could be overtaken by its stale first
+    /// copy. They go again once the path has logged in again (with its ISID, which ends the old session's
+    /// commands) or WRITE_HOLD has passed (`release_parked`).
     fn take_down(&mut self, path: usize) {
         self.sessions[path] = None;
         self.path_oldest[path] = None;
         self.down_at[path] = Some(Instant::now());
+        self.probed_at[path] = None;
+        self.alua_at[path] = None;
         self.stats[path].disconnects += 1;
         self.lanes.mark_unavailable(path);
         for slot in 0..self.slot_inflight.len() {
@@ -865,36 +969,149 @@ impl<F: Fabric> Pool<F> {
                 self.slot_inflight[slot] = false;
                 self.in_flight -= 1;
                 self.stream_stats.change(Instant::now(), false);
+                if self.slot_req[slot].write {
+                    self.slot_parked[slot] = true;
+                    self.parked += 1;
+                    self.parked_since[path].get_or_insert_with(Instant::now);
+                } else {
+                    self.retry.push(slot);
+                }
+            }
+        }
+        self.blocked_changed = true;
+    }
+
+    /// Sends the writes parked for `path` again: it has logged in again, or they waited WRITE_HOLD. Returns
+    /// how many.
+    fn unpark(&mut self, path: usize) -> usize {
+        let mut n = 0;
+        for slot in 0..self.slot_parked.len() {
+            if self.slot_parked[slot] && self.slot_path[slot] == path {
+                self.slot_parked[slot] = false;
                 self.retry.push(slot);
+                n += 1;
+            }
+        }
+        self.parked -= n;
+        self.parked_since[path] = None;
+        self.blocked_changed = true;
+        n
+    }
+
+    /// Sends again, on the other paths, the writes parked for a path that has not logged in again within
+    /// WRITE_HOLD, and says so: the target may still run their first copies.
+    fn release_parked(&mut self) {
+        if self.parked == 0 {
+            return;
+        }
+        for path in 0..self.sessions.len() {
+            if self.parked_since[path].is_some_and(|since| since.elapsed() >= WRITE_HOLD) {
+                let n = self.unpark(path);
+                crate::allocation::untracked(|| {
+                    eprintln!(
+                        "*warning* {} has not logged in again in {} s: its {n} write{} in flight when it \
+                         dropped go to the other paths now, though the target may still run their first \
+                         copies (one landing after a newer write would read back as a miscompare)",
+                        self.labels[path],
+                        WRITE_HOLD.as_secs(),
+                        if n == 1 { "" } else { "s" }
+                    )
+                });
             }
         }
     }
 
-    /// How long the pool may wait on path `p`: the time left before the oldest command on `p` has waited
-    /// `FAILOVER_AFTER`, when another path could take it over, or `COMMAND_TIMEOUT` when none could.
-    fn failover_wait(&mut self, p: usize) -> Duration {
-        let limit = if self.lanes.usable_count() < 2 {
-            COMMAND_TIMEOUT
-        } else {
-            FAILOVER_AFTER
-        };
-        let left = |started: Instant| {
-            limit
-                .saturating_sub(started.elapsed())
-                .max(Duration::from_millis(1))
-        };
-        // The bound's time left, while there is some: it is no more than the oldest command's.
+    /// The oldest command in flight on path `p`: when it was sent, or no later. None with nothing in flight.
+    fn oldest(&mut self, p: usize, limit: Duration) -> Option<Instant> {
+        // The bound, while its time is not up: it is no later than the oldest command's.
         if let Some(bound) = self.path_oldest[p]
-            && left(bound) > Duration::from_millis(1)
+            && bound.elapsed() < limit
         {
-            return left(bound);
+            return Some(bound);
         }
         let oldest = (0..self.slot_inflight.len())
             .filter(|&s| self.slot_inflight[s] && self.slot_path[s] == p)
             .map(|s| self.slot_started[s])
             .min();
         self.path_oldest[p] = oldest;
-        oldest.map_or(limit, left)
+        oldest
+    }
+
+    /// How long the pool may wait on busy path `p` before it gives the path up. With no other path to take its
+    /// commands over, until its oldest command has waited COMMAND_TIMEOUT. With one, until FAILOVER_AFTER;
+    /// past that, a transport that can be pinged is asked whether its connection is still there. A path that
+    /// carried a PDU within FAILOVER_AFTER, or answers the ping within PROBE_WAIT, is slow, not lost: its
+    /// commands wait COMMAND_TIMEOUT as on a lone path, so a LUN slow behind every path (a pause in the array)
+    /// drops nothing. Sends that ping when it is due. 1 ms: give the path up now.
+    fn failover_wait(&mut self, p: usize) -> Duration {
+        const NOW: Duration = Duration::from_millis(1);
+        let alternative = self.lanes.usable_count() >= 2;
+        let limit = if alternative {
+            FAILOVER_AFTER
+        } else {
+            COMMAND_TIMEOUT
+        };
+        let Some(oldest) = self.oldest(p, limit) else {
+            return limit;
+        };
+        let left = |limit: Duration| limit.saturating_sub(oldest.elapsed()).max(NOW);
+        if left(limit) > NOW || !alternative {
+            return left(limit);
+        }
+        // Late, and another path could take its commands: is the connection still there?
+        let Some(heard) = self.sessions[p].as_ref().and_then(|s| s.heard()) else {
+            return NOW;
+        };
+        let total = left(COMMAND_TIMEOUT);
+        let quiet = heard.elapsed();
+        if total == NOW || quiet < FAILOVER_AFTER {
+            return total.min(FAILOVER_AFTER.saturating_sub(quiet).max(NOW));
+        }
+        match self.probed_at[p] {
+            // Pinged since the path last spoke: wait out the ping, then give up.
+            Some(at) if at > heard => total.min(PROBE_WAIT.saturating_sub(at.elapsed()).max(NOW)),
+            _ => {
+                let sent = self.sessions[p].as_mut().map(|s| s.probe());
+                self.probed_at[p] = Some(Instant::now());
+                match sent {
+                    Some(Ok(true)) => total.min(PROBE_WAIT),
+                    // No ping on this transport, or it could not be sent: give the path up as before.
+                    _ => NOW,
+                }
+            }
+        }
+    }
+
+    /// Why the pool gives up on busy path `p` (`failover_wait` ran out).
+    fn gave_up(&mut self, p: usize) -> String {
+        let alternative = self.lanes.usable_count() >= 2;
+        let limit = if alternative {
+            FAILOVER_AFTER
+        } else {
+            COMMAND_TIMEOUT
+        };
+        let waited = self
+            .oldest(p, limit)
+            .map_or(limit, |o| o.elapsed())
+            .as_secs_f64();
+        let pinged = self.probed_at[p].filter(|at| {
+            self.sessions[p]
+                .as_ref()
+                .and_then(|s| s.heard())
+                .is_some_and(|heard| heard < *at)
+        });
+        match pinged {
+            Some(at) if alternative && waited < COMMAND_TIMEOUT.as_secs_f64() => format!(
+                "the target answered neither a command in {waited:.1} s nor a ping (NOP-Out) in {:.1} \
+                 s (a lost link, a hung target, or an MTU mismatch that passes small packets and drops \
+                 large ones)",
+                at.elapsed().as_secs_f64()
+            ),
+            _ => format!(
+                "the target did not answer a command within {waited:.1} s (a hung target, a lost \
+                 link, or an MTU mismatch that passes small packets and drops large ones)"
+            ),
+        }
     }
 
     /// Waits for the next reply on any path with commands in flight, and reads it: the path, and what it said
@@ -921,8 +1138,14 @@ impl<F: Fabric> Pool<F> {
         for p in 0..self.sessions.len() {
             let socket = match self.sessions[p].as_ref() {
                 Some(session) if session.inflight() > 0 => session.socket(),
-                Some(_) => {
+                // An idle path is read too, where its target pings it (`Transport::watch_idle`).
+                Some(session) => {
                     self.path_oldest[p] = None;
+                    if session.watch_idle()
+                        && let Some(socket) = session.socket()
+                    {
+                        self.watch.add(p, socket);
+                    }
                     continue;
                 }
                 None => continue,
@@ -986,19 +1209,8 @@ impl<F: Fabric> Pool<F> {
                 if self.failover_wait(p) > Duration::from_millis(1) {
                     return Ok(None);
                 }
-                let limit = if self.lanes.usable_count() < 2 {
-                    COMMAND_TIMEOUT
-                } else {
-                    FAILOVER_AFTER
-                };
-                Ok(Some((
-                    p,
-                    Err(format!(
-                        "the target did not answer a command within {:.1} s (a hung target, a lost \
-                         link, or an MTU mismatch that passes small packets and drops large ones)",
-                        limit.as_secs_f64()
-                    )),
-                )))
+                let why = crate::allocation::untracked(|| self.gave_up(p));
+                Ok(Some((p, Err(why))))
             }
             Err(e) => Err(Failure::from(e)),
         }
@@ -1008,11 +1220,13 @@ impl<F: Fabric> Pool<F> {
     /// Workers sharing the pool are not held apart, as they were not with a session each.
     fn overlaps_in_flight(&self, req: Request, owner: usize) -> bool {
         let (lo, hi) = self.owned[owner];
+        // A write parked after its path dropped counts as in flight: the target may still run it.
         self.slot_inflight[lo..hi]
             .iter()
+            .zip(&self.slot_parked[lo..hi])
             .enumerate()
-            .any(|(at, &inflight)| {
-                if !inflight {
+            .any(|(at, (&inflight, &parked))| {
+                if !inflight && !parked {
                     return false;
                 }
                 let other = self.slot_req[lo + at];
@@ -1078,12 +1292,13 @@ impl<F: Fabric> Pool<F> {
                     self.reconnecting[path] = None;
                     self.stop = alarm_for(&format!("{} logged in again", self.labels[path]), &e);
                 }
+                // The target or LUN missing at every login since the first that found it so: a login
+                // that failed otherwise (a refused connection while the target restarts) starts the count
+                // again, below.
                 Ok(SendOpen(Err(e)))
                     if alarm_headline(&e).is_some()
                         && self.gone_since[path]
-                            .get_or_insert_with(Instant::now)
-                            .elapsed()
-                            >= GONE_LIMIT =>
+                            .is_some_and(|since| since.elapsed() >= GONE_LIMIT) =>
                 {
                     self.reconnecting[path] = None;
                     self.stop = alarm_for(
@@ -1096,6 +1311,17 @@ impl<F: Fabric> Pool<F> {
                     self.attentions[path] = Some(0);
                     self.said_failure[path] = None;
                     self.gone_since[path] = None;
+                    // The login ended the old session's commands: its parked writes can go again.
+                    let held = if self.parked_since[path].is_some() {
+                        self.unpark(path)
+                    } else {
+                        0
+                    };
+                    let held = match held {
+                        0 => String::new(),
+                        1 => "; the 1 write held since it dropped goes again".to_string(),
+                        n => format!("; the {n} writes held since it dropped go again"),
+                    };
                     let lun = self.fabric.identity().map_or_else(
                         || "the same LUN".to_string(),
                         |id| format!("the same LUN ({id})"),
@@ -1107,7 +1333,8 @@ impl<F: Fabric> Pool<F> {
                     let at = self.dropped_at[path].take();
                     match at.filter(|_| first_to_say("up", &self.labels[path])) {
                         Some(at) => eprintln!(
-                            "*note* {} logged in again after {:.1} s: {lun}, {size}; it takes I/O again",
+                            "*note* {} logged in again after {:.1} s: {lun}, {size}; it takes I/O \
+                             again{held}",
                             self.labels[path],
                             at.elapsed().as_secs_f64()
                         ),
@@ -1119,8 +1346,11 @@ impl<F: Fabric> Pool<F> {
                         }
                         None => {}
                     }
-                    self.lanes
-                        .set_tier(path, session.tier().unwrap_or(super::lanes::TIER_OPTIMIZED));
+                    let tier = session.tier().unwrap_or(super::lanes::TIER_OPTIMIZED);
+                    self.lanes.set_tier(path, tier);
+                    self.stats[path].alua = session.tier();
+                    self.alua_at[path] =
+                        (tier >= super::lanes::TIER_STANDBY).then(|| Instant::now() + ALUA_RECHECK);
                     self.sessions[path] = Some(session);
                     self.down_at[path] = None;
                     self.stats[path].reconnects += 1;
@@ -1129,6 +1359,11 @@ impl<F: Fabric> Pool<F> {
                 Ok(SendOpen(Err(e))) => {
                     self.reconnecting[path] = None;
                     self.down_at[path] = Some(Instant::now());
+                    if alarm_headline(&e).is_some() {
+                        self.gone_since[path].get_or_insert_with(Instant::now);
+                    } else {
+                        self.gone_since[path] = None;
+                    }
                     // Each failure is said when it is new, and again every half minute while it lasts.
                     let say = match &self.said_failure[path] {
                         Some((said, at)) => *said != e || at.elapsed() >= Duration::from_secs(30),
@@ -1191,13 +1426,17 @@ impl<F: Fabric> Pool<F> {
             observer,
         } = arena;
         let block = self.geometry.block_len as u64;
-        let mut held: Option<(usize, Request)> = None;
+        // The request to send next, and whether it is new from the source (not one sent before, or one that
+        // waited for an overlapping request): a new one also waits behind its worker's blocked requests.
+        let mut held: Option<(usize, Request, bool)> = None;
         let mut exhausted = false;
         loop {
             // Bring back any path whose wait is over, even while the others are busy.
             self.try_reconnect();
             crate::allocation::untracked(|| self.recheck_lun());
             self.stop_if_changed()?;
+            self.recheck_alua();
+            self.release_parked();
             if let Some(bell) = bell {
                 bell.set_endpoints(self.lanes.usable_count());
             }
@@ -1215,9 +1454,10 @@ impl<F: Fabric> Pool<F> {
             // Send as much as the paths will take.
             loop {
                 if held.is_none() {
-                    if let Some(slot) = self.retry.pop() {
-                        held = Some((slot, self.slot_req[slot]));
-                    } else if exhausted {
+                    held = self.next_ready().map(|(slot, req)| (slot, req, false));
+                }
+                if held.is_none() {
+                    if exhausted {
                         break;
                     } else if explicit {
                         match next() {
@@ -1225,13 +1465,13 @@ impl<F: Fabric> Pool<F> {
                                 self.slot_req[slot] = req;
                                 // SAFETY: slot `slot` is `stride` bytes into the arena.
                                 self.slot_buf[slot] = unsafe { base.add(slot * stride) };
-                                held = Some((slot, req));
+                                held = Some((slot, req, true));
                             }
                             Offer::Asked(ask) => {
                                 self.slot_req[ask.slot] = ask.req;
                                 self.slot_buf[ask.slot] = ask.buf.0;
                                 self.race[self.owner_of[ask.slot]] = ask.race;
-                                held = Some((ask.slot, ask.req));
+                                held = Some((ask.slot, ask.req, true));
                             }
                             Offer::Wait => break,
                             Offer::Done => exhausted = true,
@@ -1253,7 +1493,7 @@ impl<F: Fabric> Pool<F> {
                                     };
                                     prepare(req, buf);
                                 }
-                                held = Some((slot, req));
+                                held = Some((slot, req, true));
                             }
                             Offer::Asked(_) => {
                                 return Err(Failure::from(io::Error::other(
@@ -1268,7 +1508,7 @@ impl<F: Fabric> Pool<F> {
                         continue;
                     }
                 }
-                let Some((slot, req)) = held else {
+                let Some((slot, req, new)) = held else {
                     continue;
                 };
                 if req.offset % block != 0 || !(req.len as u64).is_multiple_of(block) {
@@ -1279,59 +1519,40 @@ impl<F: Fabric> Pool<F> {
                 }
                 let io = io_of(req, block).map_err(|e| Failure::from(io::Error::other(e)))?;
                 // Commands on different queues have no mutual order, so a request that overlaps one still in
-                // flight (with either side a write) waits for it to complete.
+                // flight (with either side a write) waits for it to complete, and its worker's newer requests
+                // wait behind it. Other workers sharing the pool go on.
                 let owner = self.owner_of[slot];
-                if self.overlaps_in_flight(req, owner) {
-                    break;
+                let behind = new && self.worker_blocked[owner] > 0;
+                if behind || self.overlaps_in_flight(req, owner) {
+                    if new {
+                        self.blocked.push(slot);
+                    } else {
+                        // Sent before, so older than anything its worker has blocked.
+                        self.blocked.insert(0, slot);
+                    }
+                    self.worker_blocked[owner] += 1;
+                    held = None;
+                    if self.owned.len() == 1 {
+                        break;
+                    }
+                    continue;
                 }
                 let verify_read = req.verify && !req.write;
                 let Some(path) = self.path_with_room(verify_read, owner) else {
-                    if self.any_down() {
-                        // The paths that are up are full: finish their commands, and a down path
-                        // reconnects meanwhile.
-                        if self.in_flight > 0 {
-                            break;
-                        }
-                        // Nothing is usable: wait for a reconnect, then try again, for NO_PATH_LIMIT.
-                        let since = *self.no_path_since.get_or_insert_with(Instant::now);
-                        if !self.said_no_path {
-                            self.said_no_path = true;
-                            crate::allocation::untracked(|| {
-                                eprintln!(
-                                    "*warning* no path can take I/O now (the last error: {}); spit \
-                                     tries each again every {} s, for up to {} s",
-                                    self.last_error.as_deref().unwrap_or("none reported"),
-                                    RECONNECT_AFTER.as_secs(),
-                                    NO_PATH_LIMIT.as_secs()
-                                )
-                            });
-                        }
-                        if since.elapsed() >= NO_PATH_LIMIT {
-                            return Err(Failure::from(io::Error::other(alarm(
-                                DISAPPEARED,
-                                &[
-                                    format!(
-                                        "no path could reach it for {} s",
-                                        NO_PATH_LIMIT.as_secs()
-                                    ),
-                                    format!(
-                                        "the last error: {}",
-                                        self.last_error.as_deref().unwrap_or("none reported")
-                                    ),
-                                ],
-                            ))));
-                        }
-                        std::thread::sleep(RECONNECT_POLL);
-                        self.try_reconnect();
-                        self.stop_if_changed()?;
-                        continue;
+                    // The paths that can take I/O are full: finish their commands, and a down path
+                    // reconnects meanwhile.
+                    if self.in_flight > 0 {
+                        break;
                     }
-                    if self.lanes.pick_available().is_none() {
-                        return Err(Failure::from(io::Error::other(
-                            "no path can take I/O: each is standby, unavailable or transitioning",
-                        )));
+                    if self.lanes.pick_available().is_some() {
+                        // A path can take I/O but none has room, with nothing in flight: the target
+                        // closed its command window.
+                        self.wait_for_window()?;
+                    } else {
+                        // No path can take I/O: down, or standby, unavailable or transitioning.
+                        self.wait_for_a_path()?;
                     }
-                    break;
+                    continue;
                 };
                 if let Some(Some(session)) = self.sessions.get(path).map(|s| s.as_ref()) {
                     session
@@ -1370,7 +1591,7 @@ impl<F: Fabric> Pool<F> {
                 self.slot_path[slot] = path;
                 self.path_oldest[path].get_or_insert(now);
                 self.in_flight += 1;
-                self.no_path_since = None;
+                self.window_since = None;
                 self.stream_stats.change(now, true);
                 if let Some(counter) = observer {
                     counter.submitted(1);
@@ -1378,16 +1599,15 @@ impl<F: Fabric> Pool<F> {
                 held = None;
             }
             if self.in_flight == 0 {
-                if exhausted && self.retry.is_empty() {
+                let waiting = !self.retry.is_empty() || !self.blocked.is_empty() || self.parked > 0;
+                if exhausted && held.is_none() && !waiting {
                     return Ok(());
-                }
-                if held.is_some() {
-                    return Err(Failure::from(io::Error::other(
-                        "no path has room for a request",
-                    )));
                 }
                 if let Some(bell) = bell {
                     self.idle(bell);
+                } else if self.parked > 0 && self.retry.is_empty() {
+                    // Requests wait for writes parked on a path that dropped: wait for its login.
+                    std::thread::sleep(RECONNECT_POLL);
                 }
                 continue;
             }
@@ -1412,7 +1632,9 @@ impl<F: Fabric> Pool<F> {
             };
             self.slot_inflight[done.tag] = false;
             self.in_flight -= 1;
-            self.stream_stats.change(Instant::now(), false);
+            self.blocked_changed = true;
+            let now = Instant::now();
+            self.stream_stats.change(now, false);
             if let Some(counter) = observer {
                 counter.completed(1);
             }
@@ -1427,10 +1649,14 @@ impl<F: Fabric> Pool<F> {
             }
             if done.status == 0 {
                 self.attentions[p] = None;
+                // A command that finished, not one sent: a port that answers each command with
+                // "transitioning" must not hold the run forever.
                 self.said_no_path = false;
-                let nanos = self.slot_started[slot].elapsed().as_nanos() as u64;
+                self.no_path_since = None;
+                let nanos = now.duration_since(self.slot_started[slot]).as_nanos() as u64;
                 self.lanes.record(p, nanos);
                 self.stats[p].record(req.write, req.len as u64, nanos);
+                self.stream_stats.latency(nanos);
                 if req.write {
                     self.last_write_path[self.owner_of[slot]] = Some(p);
                 }
@@ -1482,15 +1708,13 @@ impl<F: Fabric> Pool<F> {
                     }
                 }
             } else if done.unavailable {
-                let reason = crate::allocation::untracked(|| {
-                    self.sessions[p]
-                        .as_ref()
-                        .map_or_else(String::new, |s| s.unavailable(&done))
-                });
-                self.failed.push((p, reason));
-                self.stats[p].failovers += 1;
-                self.lanes.mark_unavailable(p);
+                // The port cannot take I/O now (ALUA standby, unavailable, transitioning): the command was not
+                // run. It goes to another path, or waits for one, and the port is asked its state again.
                 self.retry.push(slot);
+                self.stats[p].failovers += 1;
+                if self.alua_at[p].is_none() {
+                    crate::allocation::untracked(|| self.out_of_rotation(p, &done));
+                }
             } else {
                 let io = io_of(req, block).unwrap_or(Io {
                     write: req.write,
@@ -1504,6 +1728,278 @@ impl<F: Fabric> Pool<F> {
                 return Err(Failure::from(io::Error::other(message)));
             }
         }
+    }
+
+    /// With nothing to send (a paced wait between batches), what each pass of the drive loop does besides
+    /// I/O: down paths log in again, ports out of rotation are asked their state, and idle paths read what
+    /// the target sent (its pings).
+    pub fn tend(&mut self) {
+        self.try_reconnect();
+        self.recheck_alua();
+        for path in 0..self.sessions.len() {
+            let failed = self.sessions[path]
+                .as_mut()
+                .and_then(|session| session.tick().err());
+            if let Some(e) = failed {
+                self.disconnect(path, &e);
+            }
+        }
+    }
+
+    /// The next request held back that can go: one to send again (a failover, a port that could not take
+    /// it), or the oldest blocked request of a worker whose overlapping request has finished.
+    fn next_ready(&mut self) -> Option<(usize, Request)> {
+        if let Some(slot) = self.retry.pop() {
+            return Some((slot, self.slot_req[slot]));
+        }
+        if !self.blocked_changed {
+            return None;
+        }
+        self.seen.fill(false);
+        for i in 0..self.blocked.len() {
+            let slot = self.blocked[i];
+            let owner = self.owner_of[slot];
+            if self.seen[owner] {
+                continue;
+            }
+            // Only a worker's oldest blocked request may go: the rest keep their order behind it.
+            self.seen[owner] = true;
+            if !self.overlaps_in_flight(self.slot_req[slot], owner) {
+                self.blocked.remove(i);
+                self.worker_blocked[owner] -= 1;
+                return Some((slot, self.slot_req[slot]));
+            }
+        }
+        self.blocked_changed = false;
+        None
+    }
+
+    /// Takes path `p` out of rotation after it answered that it cannot take I/O, and says so once.
+    fn out_of_rotation(&mut self, p: usize, done: &Done) {
+        let reason = self.sessions[p]
+            .as_ref()
+            .map_or_else(String::new, |s| s.unavailable(done));
+        self.lanes.mark_unavailable(p);
+        self.alua_at[p] = Some(Instant::now() + ALUA_RECHECK);
+        self.last_error = Some(format!("{}: {reason}", self.labels[p]));
+        if !self.failed.iter().any(|(path, _)| *path == p) {
+            self.failed.push((p, reason.clone()));
+        }
+        if first_to_say("unavailable", &self.labels[p]) {
+            eprintln!(
+                "*warning* {} cannot take I/O now ({reason}); its commands go to {}, and spit {} every {} s",
+                self.labels[p],
+                if self.lanes.pick_available().is_some() {
+                    "the other paths"
+                } else {
+                    "a path that can"
+                },
+                if self.stats[p].alua.is_some() {
+                    "asks its ALUA state"
+                } else {
+                    "tries it again (it reports no ALUA state)"
+                },
+                ALUA_RECHECK.as_secs()
+            );
+        }
+    }
+
+    /// Asks each port out of rotation for its ALUA state (`Transport::refresh_tier`) when it is due, with
+    /// nothing in flight on it: one that can take I/O again goes back in, at its tier. A target that does not
+    /// say is tried with I/O again.
+    fn recheck_alua(&mut self) {
+        let now = Instant::now();
+        for p in 0..self.sessions.len() {
+            if self.alua_at[p].is_none_or(|at| at > now) {
+                continue;
+            }
+            let Some(session) = self.sessions[p].as_mut() else {
+                self.alua_at[p] = None;
+                continue;
+            };
+            if session.inflight() > 0 {
+                continue;
+            }
+            let mark = crate::allocation::count_now();
+            let asked = session.refresh_tier();
+            crate::allocation::forgive_since(mark);
+            match asked {
+                Err(e) => {
+                    let why =
+                        crate::allocation::untracked(|| format!("asking its ALUA state: {e}"));
+                    self.disconnect(p, &why);
+                }
+                Ok(tier) => {
+                    if let Some(tier) = tier {
+                        self.lanes.set_tier(p, tier);
+                        self.stats[p].alua = Some(tier);
+                    }
+                    let usable = tier.is_none_or(|t| t < super::lanes::TIER_STANDBY);
+                    self.alua_at[p] = (!usable).then(|| now + ALUA_RECHECK);
+                    let unavailable = self.lanes.is_unavailable(p);
+                    self.lanes.mark_available(p);
+                    self.blocked_changed = true;
+                    if usable
+                        && unavailable
+                        && tier.is_some()
+                        && first_to_say("available", &self.labels[p])
+                    {
+                        crate::allocation::untracked(|| {
+                            eprintln!(
+                                "*note* {} can take I/O again: its ALUA state is {}",
+                                self.labels[p],
+                                super::lanes::tier_name(tier.unwrap_or_default())
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// With nothing in flight, a path can take I/O but none has room: the target closed its command window
+    /// (MaxCmdSN) on every one. Its PDUs open it again, and with nothing in flight it sends none unasked, so
+    /// spit pings each such path (an immediate NOP-Out, which the window does not hold back) and reads what
+    /// comes. A window closed for COMMAND_TIMEOUT takes its path down: it logs in again with a new one.
+    fn wait_for_window(&mut self) -> std::result::Result<(), Failure> {
+        let since = *self.window_since.get_or_insert_with(Instant::now);
+        let closed: Vec<usize> = crate::allocation::untracked(|| {
+            (0..self.sessions.len())
+                .filter(|&p| {
+                    self.lanes.is_usable(p)
+                        && self.sessions[p].as_ref().is_some_and(|s| !s.can_submit())
+                })
+                .collect()
+        });
+        if since.elapsed() >= COMMAND_TIMEOUT {
+            self.window_since = None;
+            for p in closed {
+                let why = crate::allocation::untracked(|| {
+                    format!(
+                        "the target kept its command window closed (MaxCmdSN below the next CmdSN) for \
+                         {} s with nothing in flight",
+                        COMMAND_TIMEOUT.as_secs()
+                    )
+                });
+                self.disconnect(p, &why);
+            }
+            return self.stop_if_changed();
+        }
+        for &p in &closed {
+            if self.probed_at[p].is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                continue;
+            }
+            self.probed_at[p] = Some(Instant::now());
+            let mark = crate::allocation::count_now();
+            let sent = self.sessions[p].as_mut().map(|s| s.probe());
+            if let Some(Err(e)) = sent {
+                crate::allocation::forgive_since(mark);
+                self.disconnect(p, &e);
+            }
+        }
+        self.read_idle(WINDOW_WAIT, None);
+        self.try_reconnect();
+        self.stop_if_changed()
+    }
+
+    /// Waits up to `wait` for a PDU on any path with a session (or `bell`), and handles one: what a path
+    /// with nothing in flight hears unasked (a ping, its command window, an Async Message). True when the
+    /// bell rang. Without sockets to wait on, sleeps; `tick` reads the paths.
+    fn read_idle(&mut self, wait: Duration, bell: Option<&Shared>) -> bool {
+        self.watch.clear();
+        for p in 0..self.sessions.len() {
+            if let Some(socket) = self.sessions[p]
+                .as_ref()
+                .filter(|s| s.watch_idle() || s.inflight() > 0)
+                .and_then(|s| s.socket())
+            {
+                self.watch.add(p, socket);
+            }
+        }
+        if let Some(socket) = bell.and_then(Shared::socket) {
+            self.watch.add(BELL, socket);
+        }
+        if self.watch.is_empty() || !super::wait::SUPPORTED {
+            std::thread::sleep(wait.min(RECONNECT_POLL));
+            return false;
+        }
+        match self.watch.wait(wait, self.next_wait) {
+            Ok(Some(BELL)) => true,
+            Ok(Some(p)) => {
+                self.next_wait = p + 1;
+                let mark = crate::allocation::count_now();
+                let step = self.sessions[p].as_mut().map(|s| s.step());
+                match step {
+                    Some(Err(e)) => {
+                        crate::allocation::forgive_since(mark);
+                        self.disconnect(p, &e);
+                    }
+                    Some(Ok(Some(_))) => {
+                        crate::allocation::forgive_since(mark);
+                        self.disconnect(p, "the target finished a command that was not in flight");
+                    }
+                    _ => {}
+                }
+                false
+            }
+            Ok(None) => false,
+            Err(_) => {
+                std::thread::sleep(RECONNECT_POLL);
+                false
+            }
+        }
+    }
+
+    /// No path can take I/O, with nothing in flight: every path is down, or answers that it is standby,
+    /// unavailable or transitioning. Waits a moment for a path to come back (a reconnect, an ALUA state
+    /// asked again), for NO_PATH_LIMIT in all; then the run stops.
+    fn wait_for_a_path(&mut self) -> std::result::Result<(), Failure> {
+        let since = *self.no_path_since.get_or_insert_with(Instant::now);
+        let last = || {
+            self.last_error
+                .as_deref()
+                .unwrap_or("none reported")
+                .to_string()
+        };
+        if !self.said_no_path {
+            self.said_no_path = true;
+            crate::allocation::untracked(|| {
+                eprintln!(
+                    "*warning* no path can take I/O now (the last error: {}); spit tries each again \
+                     every {} s, for up to {} s",
+                    last(),
+                    if self.any_down() {
+                        RECONNECT_AFTER.as_secs()
+                    } else {
+                        ALUA_RECHECK.as_secs()
+                    },
+                    NO_PATH_LIMIT.as_secs()
+                )
+            });
+        }
+        if since.elapsed() >= NO_PATH_LIMIT {
+            let details = crate::allocation::untracked(|| {
+                [
+                    format!("no path could reach it for {} s", NO_PATH_LIMIT.as_secs()),
+                    format!("the last error: {}", last()),
+                ]
+            });
+            return Err(Failure::from(io::Error::other(if self.any_down() {
+                alarm(DISAPPEARED, &details)
+            } else {
+                format!(
+                    "no path could take I/O for {} s: each is standby, unavailable or transitioning \
+                     (ALUA); {}",
+                    NO_PATH_LIMIT.as_secs(),
+                    details[1]
+                )
+            })));
+        }
+        self.read_idle(RECONNECT_POLL, None);
+        self.try_reconnect();
+        self.recheck_alua();
+        self.release_parked();
+        self.stop_if_changed()
     }
 }
 
@@ -1540,7 +2036,7 @@ impl<F: Fabric> Pool<F> {
     }
 
     /// A shared pool with nothing in flight waits for a worker's request, or `IDLE_WAKE`, so a reconnect and
-    /// the LUN's check still run on time.
+    /// the LUN's check still run on time, and reads what its paths hear meanwhile.
     fn idle(&mut self, bell: &Shared) {
         if !bell.sleep() {
             return;
@@ -1548,15 +2044,11 @@ impl<F: Fabric> Pool<F> {
         let pending = self.rechecking.is_some()
             || self.reconnecting.iter().any(Option::is_some)
             || self.down_at.iter().any(Option::is_some);
+        // Parked writes and ports out of rotation are looked at again soon too.
+        let pending = pending || self.parked > 0 || self.alua_at.iter().any(Option::is_some);
         let wait = if pending { PENDING_WAKE } else { IDLE_WAKE };
-        self.watch.clear();
-        let waited = bell.socket().map(|socket| {
-            self.watch.add(BELL, socket);
-            self.watch.wait(wait, 0)
-        });
-        if !matches!(waited, Some(Ok(_))) {
-            std::thread::sleep(RECONNECT_POLL);
-        }
+        // The paths are read meanwhile: a target pings an idle connection.
+        self.read_idle(wait, Some(bell));
         bell.woke();
     }
 }
@@ -1673,6 +2165,7 @@ impl<F: Fabric> AsyncIo for Pool<F> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared::Ask;
     use super::*;
     use std::collections::VecDeque;
 
@@ -1685,14 +2178,31 @@ mod tests {
         bad: Option<u64>,
         broken: bool,
         flushed: Result<Flushed>,
+        /// When the target last sent anything, for a transport that says (`Transport::heard`); pings sent.
+        heard: Option<Instant>,
+        probes: usize,
+        /// A command window that stays closed until the path is pinged.
+        closed: bool,
+        /// Commands answered "transitioning" before the port takes I/O again.
+        transitioning: usize,
+        /// The tags submitted, in order.
+        sent: Vec<usize>,
     }
 
     impl Transport for Disk {
         fn can_submit(&self) -> bool {
-            true
+            !self.closed
         }
         fn inflight(&self) -> usize {
             self.done.len()
+        }
+        fn heard(&self) -> Option<Instant> {
+            self.heard
+        }
+        fn probe(&mut self) -> Result<bool> {
+            self.probes += 1;
+            self.closed = false;
+            Ok(self.heard.is_some())
         }
         fn check(&self, _: Io) -> Result<()> {
             Ok(())
@@ -1704,11 +2214,18 @@ mod tests {
             let at = io.lba as usize * 512;
             // SAFETY: the caller gives a buffer of `len` bytes.
             unsafe { std::ptr::copy_nonoverlapping(self.data[at..at + len].as_ptr(), buf, len) };
+            self.sent.push(tag);
+            let unavailable = self.transitioning > 0;
+            self.transitioning = self.transitioning.saturating_sub(1);
             self.done.push_back(Done {
                 tag,
-                status: if self.bad == Some(io.lba) { 2 } else { 0 },
+                status: if self.bad == Some(io.lba) || unavailable {
+                    2
+                } else {
+                    0
+                },
                 code: 0,
-                unavailable: false,
+                unavailable,
                 sense: [0; SENSE_CAPACITY],
                 sense_len: 0,
             });
@@ -1764,6 +2281,11 @@ mod tests {
                     bad: None,
                     broken: false,
                     flushed: Ok(Flushed::Stored),
+                    heard: None,
+                    probes: 0,
+                    closed: false,
+                    transitioning: 0,
+                    sent: Vec::with_capacity(1 << 16),
                 },
                 geometry,
             ))
@@ -2037,9 +2559,207 @@ mod tests {
         answer(&mut pool, Err(format!("path1: {LUN_GONE} 0; it has LUN 1")));
         assert!(pool.stop.is_none() && pool.sessions[1].is_none());
         assert!(pool.gone_since[1].is_some());
+        // A login that fails otherwise (the target restarting refuses it) starts the count again: the LUN
+        // was not missing at every login since.
+        answer(&mut pool, Err("path1: connection refused".into()));
+        assert!(pool.gone_since[1].is_none());
+        answer(&mut pool, Err(format!("path1: {LUN_GONE} 0; it has LUN 1")));
+        assert!(pool.stop.is_none() && pool.gone_since[1].is_some());
         // Back the same: up, and the time it was missing forgotten.
         let back = Disks(vec![vec![7u8; 1 << 20]]).open(&0);
         answer(&mut pool, back);
         assert!(pool.sessions[1].is_some() && pool.gone_since[1].is_none());
+    }
+
+    /// A pool over two paths to one in-memory LUN, with slots for workers of `depths`.
+    fn two_paths(depths: &[usize]) -> Pool<Disks> {
+        let lun = by_block();
+        let mut pool = Pool::open(
+            Disks(vec![lun.clone(), lun]),
+            &[0, 1],
+            Policy::RoundRobin,
+            1,
+        )
+        .unwrap();
+        pool.reserve_for(depths);
+        pool
+    }
+
+    /// Puts `req` in flight on `path` in `slot`, as the drive loop does.
+    fn in_flight(pool: &mut Pool<Disks>, slot: usize, path: usize, req: Request) {
+        pool.slot_req[slot] = req;
+        pool.slot_inflight[slot] = true;
+        pool.slot_path[slot] = path;
+        pool.slot_started[slot] = Instant::now();
+        pool.in_flight += 1;
+        pool.stream_stats.change(Instant::now(), true);
+    }
+
+    fn write_at(offset: u64) -> Request {
+        Request {
+            offset,
+            len: 512,
+            write: true,
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn writes_on_a_dropped_path_wait_for_its_login_and_reads_go_at_once() {
+        let mut pool = two_paths(&[4]);
+        let read = Request {
+            offset: 4096,
+            len: 512,
+            ..Request::default()
+        };
+        in_flight(&mut pool, 0, 1, write_at(0));
+        in_flight(&mut pool, 1, 1, read);
+        pool.take_down(1);
+        assert_eq!(pool.retry, vec![1]);
+        assert!(pool.slot_parked[0] && pool.parked == 1);
+        // A later request that overlaps the parked write waits for it: the target may still run it.
+        assert!(pool.overlaps_in_flight(write_at(0), 0));
+        assert!(!pool.overlaps_in_flight(write_at(8192), 0));
+        // The path logs in again: the old session's commands are over, so the write goes again.
+        let (tx, rx) = mpsc::channel();
+        tx.send(SendOpen(Disks(vec![by_block()]).open(&0))).unwrap();
+        pool.reconnecting[1] = Some(rx);
+        pool.reconnect_due_paths();
+        assert_eq!(pool.retry, vec![1, 0]);
+        assert!(!pool.slot_parked[0] && pool.parked == 0);
+        // Parked, and its path never back: it goes elsewhere once WRITE_HOLD has passed.
+        pool.retry.clear();
+        pool.in_flight = 0;
+        in_flight(&mut pool, 2, 1, write_at(0));
+        pool.take_down(1);
+        pool.release_parked();
+        assert!(pool.retry.is_empty());
+        pool.parked_since[1] = Some(Instant::now() - WRITE_HOLD);
+        pool.release_parked();
+        assert_eq!(pool.retry, vec![2]);
+    }
+
+    #[test]
+    fn a_late_path_that_answers_a_ping_keeps_its_commands() {
+        let mut pool = two_paths(&[4]);
+        let long_ago = Instant::now() - FAILOVER_AFTER - Duration::from_millis(500);
+        in_flight(&mut pool, 0, 0, write_at(0));
+        pool.slot_started[0] = long_ago;
+        // A transport that cannot be pinged is given up at FAILOVER_AFTER, as before.
+        assert_eq!(pool.failover_wait(0), Duration::from_millis(1));
+        // One that has said nothing since is pinged, and waited on for PROBE_WAIT.
+        pool.sessions[0].as_mut().unwrap().heard = Some(long_ago);
+        pool.path_oldest[0] = None;
+        let wait = pool.failover_wait(0);
+        assert!(
+            wait > Duration::from_secs(2) && wait <= PROBE_WAIT,
+            "{wait:?}"
+        );
+        assert_eq!(pool.sessions[0].as_ref().unwrap().probes, 1);
+        // Asked again meanwhile, it is not pinged again.
+        pool.failover_wait(0);
+        assert_eq!(pool.sessions[0].as_ref().unwrap().probes, 1);
+        // It answers: slow, not lost. Its command waits on, toward COMMAND_TIMEOUT.
+        pool.sessions[0].as_mut().unwrap().heard = Some(Instant::now());
+        assert!(pool.failover_wait(0) > Duration::from_secs(2));
+        // Silent for PROBE_WAIT after a ping: given up, and why.
+        pool.sessions[0].as_mut().unwrap().heard = Some(long_ago);
+        pool.probed_at[0] = Some(Instant::now() - PROBE_WAIT);
+        assert_eq!(pool.failover_wait(0), Duration::from_millis(1));
+        let why = pool.gave_up(0);
+        assert!(why.contains("nor a ping (NOP-Out)"), "{why}");
+    }
+
+    /// Runs `requests` through the pool as one batch.
+    fn run_batch(
+        pool: &mut Pool<Disks>,
+        requests: &mut [Request],
+    ) -> std::result::Result<(), String> {
+        let mut arena = vec![0u8; requests.len() * 512];
+        let mut errors = 0;
+        let ctx = StreamCtx {
+            fd: -1,
+            ptr: arena.as_mut_ptr(),
+            stride: 512,
+            requests,
+            timeout: Duration::from_secs(5),
+            error_limit: 0,
+            errors: &mut errors,
+            submit_batch: 4,
+            observer: None,
+        };
+        pool.execute(ctx, |_, _| {}).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn every_port_transitioning_waits_for_one_back_and_a_closed_window_for_a_ping() {
+        let mut pool = two_paths(&[4]);
+        pool.sessions[0].as_mut().unwrap().transitioning = 2;
+        pool.sessions[1].as_mut().unwrap().transitioning = 2;
+        let started = Instant::now();
+        let mut requests: Vec<Request> = (0..4).map(|i| write_at(i * 512)).collect();
+        run_batch(&mut pool, &mut requests).unwrap();
+        // Out of rotation, both, then asked again after ALUA_RECHECK and back.
+        assert!(started.elapsed() >= ALUA_RECHECK, "{:?}", started.elapsed());
+        assert_eq!(pool.lanes.usable_count(), 2);
+        assert!(pool.stats[0].failovers + pool.stats[1].failovers >= 4);
+        // Both windows closed, with nothing in flight: pinged open, not failed.
+        pool.sessions[0].as_mut().unwrap().closed = true;
+        pool.sessions[1].as_mut().unwrap().closed = true;
+        run_batch(&mut pool, &mut requests).unwrap();
+        let pinged = |p: usize| pool.sessions[p].as_ref().unwrap().probes;
+        assert!(pinged(0) + pinged(1) >= 1);
+        // The batch's latencies and depth are the run's, for --latency-out and the in-flight line.
+        let stats = pool.take_stats().unwrap();
+        assert_eq!(stats.latencies_us.len(), 8);
+        assert!(stats.max_in_flight >= 1);
+    }
+
+    #[test]
+    fn a_workers_overlapping_request_holds_up_only_that_worker() {
+        let lun = by_block();
+        let mut pool = Pool::open(Disks(vec![lun]), &[0], Policy::RoundRobin, 1).unwrap();
+        pool.reserve_for(&[2, 1]);
+        let mut arena = vec![0u8; 3 * 512];
+        let base = arena.as_mut_ptr();
+        let ask = |slot: usize, req: Request| {
+            Offer::Asked(Ask {
+                slot,
+                req,
+                // SAFETY: slot `slot` is 512 bytes into the arena.
+                buf: super::super::shared::Buf(unsafe { base.add(slot * 512) }),
+                race: false,
+            })
+        };
+        // Worker 0 writes block 0 twice; worker 1 reads block 8, after.
+        let mut offers = VecDeque::from([
+            ask(0, write_at(0)),
+            ask(1, write_at(0)),
+            ask(
+                2,
+                Request {
+                    offset: 4096,
+                    len: 512,
+                    ..Request::default()
+                },
+            ),
+        ]);
+        let arena_ctx = Arena {
+            base: std::ptr::null_mut(),
+            stride: 0,
+            observer: None,
+        };
+        pool.drive(
+            arena_ctx,
+            true,
+            || offers.pop_front().unwrap_or(Offer::Done),
+            |_, _| {},
+            |_, _| {},
+            None,
+        )
+        .unwrap();
+        // Worker 1's read went before worker 0's second write, which waited for its first.
+        assert_eq!(pool.sessions[0].as_ref().unwrap().sent, vec![0, 2, 1]);
+        drop(arena);
     }
 }

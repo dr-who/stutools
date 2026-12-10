@@ -165,6 +165,9 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself; one LUN per ru
                   each worker logs in to every path itself, with its own
                   ISIDs: j8 over 2 paths is 16 sessions. A session keeps
                   its ISID at every login of the run
+  --no-digest     offer no iSCSI header or data digest (default: CRC32C
+                  first, which a target that has it takes; each path's
+                  line says what was agreed)
   --nvme HOST[:PORT]
                   list the subsystems a discovery controller reports; PORT
                   defaults to 4420, where Linux nvmet also answers
@@ -202,10 +205,15 @@ NETWORK BLOCK DEVICES (iSCSI and NVMe/TCP, spoken by spit itself; one LUN per ru
                   random (seeded by -R), fastest (the lowest recent average
                   completion latency, after one request on each path). A
                   path whose connection drops leaves the rotation, its
-                  requests are re-sent on another, and it reconnects after 3 s.
-                  iSCSI waits: connect and each login answer 15 s; a command
-                  3 s when another path can take it, else 30 s, then its path
-                  reconnects; no usable path for 120 s ends the run
+                  reads are re-sent on another, its writes once it has logged
+                  in again (ending them at the target) or after 30 s, and it
+                  reconnects after 3 s. iSCSI waits: connect and each login
+                  answer 15 s; a command 3 s when another path can take it,
+                  then the path is pinged: one that answers in 3 s is slow,
+                  not lost, and waits 30 s, as a lone path does; then it
+                  reconnects. A port that says standby, unavailable or
+                  transitioning is asked its ALUA state every second; no
+                  usable path for 120 s ends the run
   --compliance    test every target the --iscsi and --nvme hosts report (or
                   each HOST/IQN, HOST/NQN given), and each -f /dev/... disk
                   (SAS or SCSI through SG_IO, opened O_EXCL; a multipath

@@ -30,3 +30,21 @@ m=$(($(mark) + 1)); run --target $T:lun --portal 10.0.0.9 -c rs0k4 -t 50; at 6 s
 
 section "the target closes the connection at 6 s and refuses logins until 13 s"
 m=$(($(mark) + 1)); run $P -c rs0k4 -t 16; at 6 refuse; touch /tmp/proxy/close; at 7 accept; finish; proxied $m
+
+section "both sessions answer 04/0A (ALUA transitioning, descriptor sense) for 4 s at 5 s: reads"
+m=$(($(mark) + 1)); run --iscsi 10.0.0.9/$T:lun,2 -c rs0k4 -t 12; at 5 transition; finish; proxied $m
+
+section "the same, writes read back at once (v)"
+m=$(($(mark) + 1)); run --iscsi 10.0.0.9/$T:lun,2 -c ws0k4v -t 12; at 5 transition; finish; proxied $m
+
+section "the only path's command window stays closed for 6 s at 5 s"
+m=$(($(mark) + 1)); run --target $T:lun --portal 10.0.0.9 -c rs0k4q8 -t 14; at 5 window; finish; proxied $m
+
+section "the target sends a Reject with no data at 6 s, four workers sharing the sessions"
+m=$(($(mark) + 1)); run $P -c rs0k4j4 -t 10; at 6 reject; finish; proxied $m
+
+section "the target pings the only path while its I/O pauses (on 3 s, off 10 s): one worker"
+m=$(($(mark) + 1)); run --target $T:lun --portal 10.0.0.9 -c rs0k4W3:10 -t 15; at 6 nopin; finish; proxied $m
+
+section "the same, four workers sharing the session"
+m=$(($(mark) + 1)); run --target $T:lun --portal 10.0.0.9 -c rs0k4j4W3:10 -t 15; at 6 nopin; finish; proxied $m

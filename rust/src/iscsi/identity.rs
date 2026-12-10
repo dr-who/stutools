@@ -34,7 +34,8 @@ pub struct Sampled {
 }
 
 pub fn collect(path: &Path, initiator: &str, chap: Option<Chap<'_>>) -> Result<Collected> {
-    let mut session = login_with_fallback(path, initiator, chap, "CRC32C,None")?;
+    let mut session =
+        login_with_fallback(path, initiator, chap, super::connection::digest_offer())?;
     let negotiated = session.negotiated.clone();
     let collected = gather(&mut session, negotiated)?;
     session.logout()?;
@@ -47,7 +48,8 @@ pub type TargetLuns = (Negotiated, Vec<(u16, Result<Collected>)>);
 /// Logs in to `path`'s target once and collects every LUN it reports (REPORT LUNS), in its order, each
 /// with its own result. A target that cannot report its LUNs is collected at `path`'s LUN alone.
 pub fn collect_luns(path: &Path, initiator: &str, chap: Option<Chap<'_>>) -> Result<TargetLuns> {
-    let mut session = login_with_fallback(path, initiator, chap, "CRC32C,None")?;
+    let mut session =
+        login_with_fallback(path, initiator, chap, super::connection::digest_offer())?;
     let negotiated = session.negotiated.clone();
     let luns = scsi::report_luns(&mut session)
         .ok()

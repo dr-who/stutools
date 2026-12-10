@@ -1,4 +1,4 @@
-.TH SPIT 1 "December 2026" "stutools 3.0.13" "User Commands"
+.TH SPIT 1 "December 2026" "stutools 3.0.14" "User Commands"
 .SH NAME
 spit \- Stu's powerful I/O tester, with fixed memory pools
 .SH SYNOPSIS
@@ -354,6 +354,10 @@ ISID for the run (one random base, the session's number in the qualifier), at
 every login again and in the checks before and after it; the 30 second side
 check logs in with an ISID of its own, so it never reinstates a live session.
 .TP
+.B \-\-no\-digest
+Offer no iSCSI header or data digest. By default spit offers CRC32C first,
+which a target that has it takes; each path's line says what was agreed.
+.TP
 .BI \-\-policy " rr|rrr|random|fastest"
 How a workload picks each request's path, among the paths in the best ALUA
 state: active/optimized, else active/non\-optimized; never standby,
@@ -366,8 +370,11 @@ round robin in reverse order,
 a random path (seeded by \-R), and
 .B fastest
 the path with the lowest recent average completion latency, once every path
-has taken a request. A path whose connection drops leaves the rotation, its
-requests are sent again on another path, and it reconnects after 3 seconds; a
+has taken a request. A path whose connection drops leaves the rotation: its
+reads are sent again on another path at once, its writes once it logs in
+again (which ends them at the target) or after 30 seconds, and it reconnects
+after 3 seconds. A port that answers standby, unavailable or transitioning
+(ASC 04/0A\-0C) leaves it too, and spit asks its ALUA state every second. A
 path down at the start is skipped and tried the same way; paths are opened at
 once. Each drop and each login again is said as it happens, with why. Every
 login again checks the LUN's ID, serial and size, and one path is checked on
@@ -379,9 +386,11 @@ controller is said, not refused, when the ID is random. After a run that
 wrote, spit sends SYNCHRONIZE CACHE through a usable path; a target that
 answers it cannot store what it accepted fails the run.
 iSCSI waits: the TCP connect and each login answer get 15 seconds (open\-iscsi's
-login_timeout default); a command gets 3 seconds when another path can take
-it over, else 30 seconds (the Linux SCSI disk default), after which its path
-is taken down, reconnected and the command sent again. A PDU that stops for 3
+login_timeout default); a command gets 30 seconds (the Linux SCSI disk
+default), after which its path is taken down, reconnected and the command
+sent again. When another path could take it over, a command that takes 3
+seconds has its path pinged (NOP\-Out): a path that does not answer in 3
+seconds is taken down at once. A PDU that stops for 3
 seconds midway (an MTU black hole) takes its path down. When no path has been
 usable for 120 seconds (open\-iscsi's replacement_timeout default) the run
 fails with THE LUN DISAPPEARED UNDER SPIT.

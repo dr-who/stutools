@@ -87,6 +87,8 @@ pub struct Config {
     /// `--login-per-thread`: each worker (`j`) logs in to every path itself, with its own ISIDs, instead of
     /// the workers sharing the target's sessions.
     pub login_per_thread: bool,
+    /// `--no-digest`: sessions for I/O offer no header or data digest.
+    pub no_digest: bool,
 }
 fn expand_options(args: Vec<String>) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(args.len());
@@ -304,6 +306,7 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
         path_policy: crate::paths::Policy::RoundRobin,
         dump: 0,
         login_per_thread: false,
+        no_digest: false,
     };
     if args.is_empty() {
         help();
@@ -390,6 +393,10 @@ pub fn parse(args: Vec<String>) -> Result<Option<Config>> {
             }
             "--login-per-thread" => {
                 c.login_per_thread = true;
+                continue;
+            }
+            "--no-digest" => {
+                c.no_digest = true;
                 continue;
             }
             "--verbose" => {

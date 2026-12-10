@@ -154,9 +154,12 @@ spit --target $T --portal 10.0.0.1 -c rs0k4 -t 1 -d 20
 With `-c`, requests go to the paths in the best ALUA state (optimized, else
 non-optimized, never standby) by `--policy`: `rr` round robin (the default),
 `rrr` reverse round robin, `random` (seeded by `-R`), or `fastest` (the lowest
-recent average latency). A path whose connection drops leaves the rotation,
-its requests are sent again on another path, and it reconnects after 3 s; a
-path down at the start is skipped and tried the same way; paths are opened at
+recent average latency). A path whose connection drops leaves the rotation:
+its reads are sent again on another path at once, its writes once it logs in
+again (which ends them at the target) or after 30 s, and it reconnects after
+3 s. A port that answers ALUA standby, unavailable or transitioning (ASC
+04/0A-0C) leaves it too, and spit asks its state every second. A path
+down at the start is skipped and tried the same way; paths are opened at
 once, so dead ones cost one timeout between them. Each drop and each login
 again is said as it happens, with why (the target closed the connection or
 logged spit out, a command had no answer, a digest failed). Every login again
@@ -170,9 +173,11 @@ spit sends SYNCHRONIZE CACHE through a usable path; a target that answers it
 cannot store what it accepted fails the run.
 
 spit waits 15 s for a TCP connect and for each login answer (open-iscsi's
-`login_timeout`). A command gets 3 s when another path can take it over, else
-30 s (the Linux SCSI disk default); then its path is reconnected and the command
-sent again. A PDU that stops for 3 s midway (an MTU black hole) takes its path
+`login_timeout`). A command that takes 3 s while another path could take it
+over has its path pinged (NOP-Out): a path that answers is slow, not lost, and
+its commands get 30 s (the Linux SCSI disk default), as on a lone path; one that
+does not answer in 3 s is reconnected and the commands sent again. Header and
+data digests are offered CRC32C first (`--no-digest`: none). A PDU that stops for 3 s midway (an MTU black hole) takes its path
 down. If no path has been usable for 120 s (open-iscsi's
 `replacement_timeout`), the run fails with `THE LUN DISAPPEARED UNDER SPIT`.
 

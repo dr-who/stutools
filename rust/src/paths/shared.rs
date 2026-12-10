@@ -20,7 +20,7 @@ use std::{
 };
 
 use super::{Fabric, Geometry, Pool, wait::Socket};
-use crate::io::{AsyncIo, Failure, Next, Request, StreamCtx};
+use crate::io::{AsyncIo, Failure, Next, Request, StreamCtx, StreamStats};
 
 /// A worker's buffer, handed to the pool's thread with its request.
 #[derive(Clone, Copy)]
@@ -391,6 +391,8 @@ pub fn share<F: Fabric>(
             in_flight: 0,
             race: false,
             closed: false,
+            stats: StreamStats::new(),
+            sent_at: vec![std::time::Instant::now(); depth],
         })
         .collect();
     Ok((hub, clients, geometry))
@@ -408,6 +410,10 @@ pub struct Client {
     in_flight: usize,
     race: bool,
     closed: bool,
+    /// This worker's in-flight depth and latencies, as it sees them (the pool's thread included), and when
+    /// each slot's request was handed over.
+    stats: StreamStats,
+    sent_at: Vec<std::time::Instant>,
 }
 
 impl Client {
@@ -438,6 +444,9 @@ impl Client {
             race: self.race,
         });
         self.in_flight += 1;
+        let now = std::time::Instant::now();
+        self.sent_at[slot] = now;
+        self.stats.change(now, true);
         if let Some(counter) = ctx.observer {
             counter.submitted(1);
         }
@@ -458,7 +467,14 @@ impl Client {
     fn collect(&mut self) -> Result<(), Failure> {
         self.shared
             .collect(self.worker, &mut self.replies)
-            .map_err(|e| Failure::from(io::Error::other(e)))
+            .map_err(|e| Failure::from(io::Error::other(e)))?;
+        let now = std::time::Instant::now();
+        for &(slot, _) in &self.replies {
+            self.stats.change(now, false);
+            self.stats
+                .latency(now.duration_since(self.sent_at[slot]).as_nanos() as u64);
+        }
+        Ok(())
     }
 
     /// Finishes the worker's part: whatever it still has in flight (after an error or a panic) is waited
@@ -481,6 +497,10 @@ impl Drop for Client {
 }
 
 impl AsyncIo for Client {
+    fn take_stats(&mut self) -> Option<StreamStats> {
+        Some(self.stats.take())
+    }
+
     fn stream<N, P, C>(
         &mut self,
         ctx: StreamCtx<'_>,

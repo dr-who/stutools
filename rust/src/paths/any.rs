@@ -186,4 +186,32 @@ impl Transport for AnySession {
             AnySession::Nvmeof(s) => Transport::gone(s, done),
         }
     }
+
+    fn heard(&self) -> Option<std::time::Instant> {
+        match self {
+            AnySession::Iscsi(s) => Transport::heard(s),
+            AnySession::Nvmeof(s) => Transport::heard(s),
+        }
+    }
+
+    fn probe(&mut self) -> Result<bool> {
+        match self {
+            AnySession::Iscsi(s) => Transport::probe(s),
+            AnySession::Nvmeof(s) => Transport::probe(s),
+        }
+    }
+
+    fn watch_idle(&self) -> bool {
+        match self {
+            AnySession::Iscsi(s) => Transport::watch_idle(s),
+            AnySession::Nvmeof(s) => Transport::watch_idle(s),
+        }
+    }
+
+    fn refresh_tier(&mut self) -> Result<Option<u8>> {
+        match self {
+            AnySession::Iscsi(s) => Transport::refresh_tier(s),
+            AnySession::Nvmeof(s) => Transport::refresh_tier(s),
+        }
+    }
 }

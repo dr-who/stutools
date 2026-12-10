@@ -1,6 +1,6 @@
 [package]
 name = "stutools"
-version = "3.0.13"
+version = "3.0.14"
 edition = "2024"
 rust-version = "1.90"
 authors = ["Stuart Inglis <stuart.inglis@gmail.com>"]

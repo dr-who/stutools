@@ -59,6 +59,7 @@ fn main() {
     }
     let result = cli::parse(args).and_then(|config| {
         if let Some(config) = config {
+            iscsi::connection::set_no_digest(config.no_digest);
             if let Some(settings) = config.fsfiller {
                 fsfiller::run(settings)
             } else if config.cameras.is_some() {

@@ -11,6 +11,15 @@ pub const TIER_OPTIMIZED: u8 = 0;
 pub const TIER_NON_OPTIMIZED: u8 = 1;
 pub const TIER_STANDBY: u8 = 2;
 
+/// A tier in words.
+pub fn tier_name(tier: u8) -> &'static str {
+    match tier {
+        TIER_OPTIMIZED => "active/optimized",
+        TIER_NON_OPTIMIZED => "active/non-optimized",
+        _ => "standby",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     RoundRobin,
@@ -134,6 +143,11 @@ impl Lanes {
     pub fn mark_available(&self, path: usize) {
         self.unavailable[path].store(false, Relaxed);
         self.latency_ns[path].store(0, Relaxed);
+    }
+
+    /// Whether `path` is out of rotation (down, or it said it cannot take I/O).
+    pub fn is_unavailable(&self, path: usize) -> bool {
+        self.unavailable[path].load(Relaxed)
     }
 
     pub fn mark_unavailable(&self, path: usize) {

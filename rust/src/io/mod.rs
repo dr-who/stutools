@@ -207,6 +207,14 @@ impl StreamStats {
         }
     }
 
+    /// Records one request's latency, while there is room.
+    pub fn latency(&mut self, nanos: u64) {
+        if self.latencies_us.len() < LATENCY_CAPACITY {
+            self.latencies_us
+                .push((nanos / 1000).min(u64::from(u32::MAX)) as u32);
+        }
+    }
+
     /// Returns what was measured and clears it for the next run.
     pub fn take(&mut self) -> StreamStats {
         std::mem::take(self)

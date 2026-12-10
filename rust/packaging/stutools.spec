@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.13
+Version:        3.0.14
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,18 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.14-1
+- iSCSI: a dropped path's reads go to another path at once; its writes wait for its login again (which ends them at the target), up to 30 s, so no write runs twice.
+- iSCSI: a command late by 3 s pings its path (NOP-Out); a path that answers is slow, not lost, and keeps its commands up to 30 s.
+- iSCSI: a port in ALUA standby, unavailable or transitioning (04/0A-0C, fixed or descriptor sense) leaves the rotation and is asked its state every second; with every port transitioning the run waits for one, up to 120 s.
+- iSCSI: a closed command window waits, pinging each second, instead of failing the run; idle paths answer the target's pings (NOP-In), between paced requests too.
+- iSCSI: StatSN and MaxCmdSN follow RFC 7143; a Reject with no data fails its command, not the process; a login failing for other reasons no longer counts toward DISAPPEARED.
+- iSCSI: past 2 TiB, or over 65535 blocks, READ(16) and WRITE(16).
+- iSCSI: one worker's overlapping request holds up only that worker.
+- iSCSI: CRC32C in hardware (SSE 4.2, ARMv8); read data lands in its buffer, writes go in one gathered send; Linux path runs stream; --no-digest offers none.
+- Runs over paths report in-flight counts and latency.
+- Fault benches: ALUA transitioning, a closed window, a Reject with no data, an unanswered NOP-In, storage that holds I/O for 8 s.
+
 * Fri Dec 11 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.13-1
 - The per-path table has a portal and a target column, each under its heading.
 - A test runs -F writes, then reads, for -t 10 on every platform: about 10 s each, with I/O in every second (and a sparse file on Windows).

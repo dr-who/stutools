@@ -1641,13 +1641,20 @@ struct Stream<'a> {
     /// Slot `i`'s buffer begins `i * stride` bytes past `base`.
     base: *mut u8,
     stride: usize,
+    /// Over a connection: a rate or duty wait is slept in slices (`pace`).
+    slice: bool,
 }
+
+/// The longest a paced sleep lasts over a connection before the source gives the pool its turn.
+const PACE_SLICE: Duration = Duration::from_millis(200);
 
 impl Stream<'_> {
     /// The next request for a free slot, or Wait while one overlaps another in flight, or Done once the
     /// run has stopped and nothing is owed.
     fn source(&mut self) -> Next {
-        self.pace();
+        if self.pace() {
+            return Next::Wait;
+        }
         let candidate = match self.held.pop() {
             Some(request) => Some(request),
             None => match self.due.pop_front() {
@@ -1804,8 +1811,11 @@ impl Stream<'_> {
         conflict(candidate, other) && !own_read_back
     }
 
-    /// Sleeps through rate and duty off-times before the next request.
-    fn pace(&self) {
+    /// Sleeps through rate and duty off-times before the next request. Over a connection a long wait is not
+    /// slept here: true says the wait is not over, the source answers Wait, and the pool reads its paths
+    /// meanwhile (a target pings an idle connection, and drops it when the ping goes unanswered). While
+    /// requests are in flight it sleeps not at all, so the pool collects each at once; after them, PACE_SLICE.
+    fn pace(&self) -> bool {
         loop {
             let elapsed = self.start.elapsed().as_secs_f64();
             let wait = pacing_wait(self.work, self.ops(), elapsed);
@@ -1813,7 +1823,13 @@ impl Stream<'_> {
                 .duration
                 .map_or(wait, |d| wait.min((d - elapsed).max(0.)));
             if wait <= 0. {
-                return;
+                return false;
+            }
+            if self.slice && wait > PACE_SLICE.as_secs_f64() {
+                if self.outstanding == 0 {
+                    std::thread::sleep(PACE_SLICE);
+                }
+                return true;
             }
             std::thread::sleep(Duration::from_secs_f64(wait.min(60.)));
         }
@@ -1879,6 +1895,9 @@ impl Run {
             && p.work.read_probability == 0.
             && p.work.block.is_multiple_of(4096)
             && p.lo.is_multiple_of(4096);
+        // A queue over a connection streams: its batches would wait on their slowest command, draining the
+        // queue between them, whatever the file backend is.
+        let over_paths = p.shared.is_some() || p.paths.is_some();
         let mut queue = match (p.shared.take(), &p.paths) {
             (Some(client), _) => Queue::over_shared(client, p.work.depth, p.max_len, p.timeout)?,
             (None, Some(plan)) => {
@@ -1954,7 +1973,8 @@ impl Run {
         let platform_streams = (cfg!(target_os = "linux")
             && !p.record_latency
             && (p.backend == Backend::Libaio || p.backend == Backend::Uring))
-            || cfg!(any(windows, target_os = "macos", target_os = "freebsd"));
+            || cfg!(any(windows, target_os = "macos", target_os = "freebsd"))
+            || over_paths;
         let (wv_lo, wv_hi) = (p.lo, p.hi);
         let depth = queue.requests.len();
         // Allocated here, before the clock starts: marking it during the run never allocates.
@@ -2055,6 +2075,7 @@ impl Run {
             written: self.written.as_mut(),
             base: self.queue.arena_base(),
             stride: self.queue.stride(),
+            slice: self.queue.is_connection(),
         });
         let result = self.queue.execute_stream(
             || state.borrow_mut().source(),
@@ -2105,7 +2126,13 @@ impl Run {
                 let wait = self
                     .duration
                     .map_or(wait, |d| wait.min((d - elapsed).max(0.)));
-                std::thread::sleep(std::time::Duration::from_secs_f64(wait.min(60.)));
+                if self.queue.is_connection() {
+                    // In slices, tending the paths between: they answer the target's pings.
+                    std::thread::sleep(PACE_SLICE.min(Duration::from_secs_f64(wait)));
+                    self.queue.tend();
+                } else {
+                    std::thread::sleep(Duration::from_secs_f64(wait.min(60.)));
+                }
                 continue;
             }
             let effective_depth = if self.work.rate.is_some() {
