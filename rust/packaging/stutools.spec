@@ -72,11 +72,11 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 - Runs over paths report in-flight counts and latency.
 - Fault benches: ALUA transitioning, a closed window, a Reject with no data, an unanswered NOP-In, storage that holds I/O for 8 s.
 
-* Fri Dec 11 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.13-1
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.13-1
 - The per-path table has a portal and a target column, each under its heading.
 - A test runs -F writes, then reads, for -t 10 on every platform: about 10 s each, with I/O in every second (and a sparse file on Windows).
 
-* Fri Dec 11 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.12-1
+* Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.12-1
 - Windows: a new file is sparse (FSCTL_SET_SPARSE), as on Linux and macOS, so random writes run at once instead of waiting while Windows writes zeros up to them; written once, in order, only where the filesystem has no sparse files (FAT32, exFAT).
 
 * Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.11-1

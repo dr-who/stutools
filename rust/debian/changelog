@@ -33,7 +33,7 @@ stutools (3.0.13-1) unstable; urgency=medium
   * A test runs -F writes, then reads, for -t 10 on every platform: about
     10 s each, with I/O in every second (and a sparse file on Windows).
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Fri, 11 Dec 2026 01:30:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 18:15:08 +1300
 
 stutools (3.0.12-1) unstable; urgency=medium
 
@@ -42,7 +42,7 @@ stutools (3.0.12-1) unstable; urgency=medium
     writes zeros up to them. It is written once, in order, only where the
     filesystem has no sparse files (FAT32, exFAT).
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Fri, 11 Dec 2026 01:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 18:06:30 +1300
 
 stutools (3.0.11-1) unstable; urgency=medium
 
@@ -54,7 +54,7 @@ stutools (3.0.11-1) unstable; urgency=medium
     write past a new file's written end otherwise waits while Windows
     writes zeros up to it, and the run shows no I/O.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Fri, 11 Dec 2026 00:30:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 17:47:17 +1300
 
 stutools (3.0.10-1) unstable; urgency=medium
 
@@ -64,7 +64,7 @@ stutools (3.0.10-1) unstable; urgency=medium
     and misspelt options (--iqn, --host, --protal). A secret is never
     repeated.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 23:30:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 17:16:29 +1300
 
 stutools (3.0.9-1) unstable; urgency=medium
 
@@ -76,7 +76,7 @@ stutools (3.0.9-1) unstable; urgency=medium
   * Windows: an iSCSI run failed making an NVMe host ID (no /dev/urandom);
     only NVMe paths make one now, and random bytes come from BCryptGenRandom.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 22:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 16:49:16 +1300
 
 stutools (3.0.8-1) unstable; urgency=medium
 
@@ -86,7 +86,7 @@ stutools (3.0.8-1) unstable; urgency=medium
   * A dropped path logs in again once, not once per worker.
   * iscsi/faults: the threads bench counts sessions and logins on istgt.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 21:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 16:32:38 +1300
 
 stutools (3.0.7-1) unstable; urgency=medium
 
@@ -97,7 +97,7 @@ stutools (3.0.7-1) unstable; urgency=medium
   * One bad path no longer refuses the run at the start; paths open at once.
   * Workers check the LUN size; -v blames the LUN only for most of what it read.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 18:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 11:01:59 +1300
 
 stutools (3.0.6-1) unstable; urgency=medium
 
@@ -107,7 +107,7 @@ stutools (3.0.6-1) unstable; urgency=medium
   * Data read through each path: DATA DIFFERS, SAME DATA (one volume, 2 IDs).
   * iscsi/faults: the ids bench lists istgt with one and two servers.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 12:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Thu, 10 Dec 2026 09:07:35 +1300
 
 stutools (3.0.5-1) unstable; urgency=medium
 
@@ -117,7 +117,7 @@ stutools (3.0.5-1) unstable; urgency=medium
   * After a run that wrote, SYNCHRONIZE CACHE; failure fails the run.
   * iscsi/faults: benches with bad sectors, lost links, MTU, a fault proxy.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 23:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 17:52:35 +1300
 
 stutools (3.0.4-1) unstable; urgency=medium
 
@@ -126,14 +126,14 @@ stutools (3.0.4-1) unstable; urgency=medium
   * The listing's MULTIPATH column: active/active, asymmetric or active/passive.
   * A LUN without ALUA says so: none (all active).
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 20:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 16:19:24 +1300
 
 stutools (3.0.3-1) unstable; urgency=medium
 
   * The listing is a row per LUN, with its PATHS and ALUA state across them.
   * --portal without --target lists every LUN the portals offer.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 18:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 15:54:37 +1300
 
 stutools (3.0.2-1) unstable; urgency=medium
 
@@ -141,7 +141,7 @@ stutools (3.0.2-1) unstable; urgency=medium
   * CHAP for discovery; CHAP offers SHA3-256, SHA-256, SHA-1, then MD5.
   * Refusals say why: CHAP needed or refused, initiator or address not admitted.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 17:00:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 15:47:32 +1300
 
 stutools (3.0.1-1) unstable; urgency=medium
 
@@ -155,7 +155,7 @@ stutools (3.0.1-1) unstable; urgency=medium
   * Compliance: ALUA, reservations, COMPARE AND WRITE, offloads, by clause.
   * Linux, macOS and Windows on x86_64 and arm64; FreeBSD.
 
- -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 15:20:00 +1300
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Wed, 09 Dec 2026 15:38:04 +1300
 
 stutools (2.3.0-1) unstable; urgency=medium
 
