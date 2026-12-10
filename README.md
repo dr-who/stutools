@@ -52,9 +52,10 @@ spit -F E: -G 4GiB -c ws1k64q32j4x1
 spit -F E: -G 4GiB -c rs0k4q32j4 -t 10
 ```
 
-On Windows, spit writes a new file once, in order, before the run: Windows
-makes a write past a file's written end wait while it writes zeros up to it,
-so random writes to a new file would stall.
+A new file is sparse, on Windows too: there a write past the written end of
+a file that is not sparse waits while Windows writes zeros up to it, so random
+writes to a new file would stall. Where a filesystem has no sparse files
+(FAT32, exFAT), spit writes the file once, in order, before the run.
 
 For a non-destructive raw **volume** read, run as Administrator:
 `spit -f \\.\C: -c rs0 -G 1GiB`. Keep the two leading backslashes and omit

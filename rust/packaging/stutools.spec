@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           stutools
-Version:        3.0.11
+Version:        3.0.12
 Release:        1%{?dist}
 Summary:        Stu's I/O tester, Rust implementation
 License:        Apache-2.0 AND MIT
@@ -60,6 +60,9 @@ install -m644 packaging/spit.1 %{buildroot}%{_mandir}/man1/spit.1
 %{_mandir}/man1/spit.1*
 
 %changelog
+* Fri Dec 11 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.12-1
+- Windows: a new file is sparse (FSCTL_SET_SPARSE), as on Linux and macOS, so random writes run at once instead of waiting while Windows writes zeros up to them; written once, in order, only where the filesystem has no sparse files (FAT32, exFAT).
+
 * Thu Dec 10 2026 Stuart Inglis <stuart.inglis@gmail.com> - 3.0.11-1
 - The per-path table puts the path last, so its columns line up.
 - -f on a drive (E:) or directory says it is a filesystem and gives the -F and -G commands to run on it.

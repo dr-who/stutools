@@ -1024,6 +1024,32 @@ fn windows_drive_root_explains_filesystem_and_raw_volume() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn a_new_windows_file_is_sparse_and_random_writes_run_at_once() {
+    use std::os::windows::fs::MetadataExt;
+    let prefix = std::env::temp_dir().join(format!("spit-sparse-{}", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_spit"))
+        .arg("-F")
+        .arg(&prefix)
+        .args(["-G", "4GiB", "-c", "ws0k4q32", "-t", "2", "-s", "0.5"])
+        .output()
+        .unwrap();
+    let file = std::path::PathBuf::from(format!("{}.0001", prefix.display()));
+    let attributes = fs::metadata(&file).map(|m| m.file_attributes());
+    let _ = fs::remove_file(&file);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    // FILE_ATTRIBUTE_SPARSE_FILE
+    assert!(attributes.unwrap() & 0x200 != 0, "not sparse");
+    // The first half second already wrote: no wait while 4 GiB of zeros are written.
+    let first = stderr
+        .lines()
+        .find(|l| l.starts_with('['))
+        .unwrap_or_default();
+    assert!(!first.contains("write       0 MB/s"), "{stderr}");
+}
+
 // Opt in only on a host where an administrator has authorized raw reads.
 #[cfg(windows)]
 #[test]

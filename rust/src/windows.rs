@@ -27,6 +27,35 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// FSCTL_SET_SPARSE: with no input, marks the file sparse.
+const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+/// Marks a file sparse, through a handle of its own: the run's handle is overlapped, and a control code on
+/// it would need an OVERLAPPED. A sparse file leaves the parts not yet written unallocated, so a write past
+/// its written end does not wait while Windows writes zeros up to it.
+pub fn set_sparse(path: &Path) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let mut returned = 0;
+    // SAFETY: no input or output buffers; `returned` is writable; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn drive(path: &Path) -> Option<char> {
     let s = path.as_os_str().to_str()?;
     let s = s.strip_prefix(r"\\.\").unwrap_or(s);

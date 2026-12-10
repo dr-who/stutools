@@ -1,3 +1,12 @@
+stutools (3.0.12-1) unstable; urgency=medium
+
+  * Windows: a new file is sparse (FSCTL_SET_SPARSE), as on Linux and
+    macOS, so random writes run at once instead of waiting while Windows
+    writes zeros up to them. It is written once, in order, only where the
+    filesystem has no sparse files (FAT32, exFAT).
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Fri, 11 Dec 2026 01:00:00 +1300
+
 stutools (3.0.11-1) unstable; urgency=medium
 
   * The per-path table puts the path last, so its columns line up.

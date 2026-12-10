@@ -1096,10 +1096,14 @@ fn open_target(
         )
     })?;
     if regular && (create || actual.is_some_and(|n| hi > n)) {
+        // Sparse before it is sized: on Windows a write past the written end of a file that is not waits
+        // while zeros are written up to it. A filesystem with no sparse files (FAT32, exFAT) has the new
+        // part written once instead.
+        let sparse = if write { io::make_sparse(path) } else { Ok(()) };
         file.set_len(hi)
             .map_err(|e| format!("set file length to {hi} bytes for {}: {e}", path.display()))?;
-        if cfg!(windows) && write {
-            lay_out(path, actual.unwrap_or(0).min(hi), hi)?;
+        if let Err(e) = sparse {
+            lay_out(path, actual.unwrap_or(0).min(hi), hi, &e.to_string())?;
         }
     }
     Ok(file)
@@ -1120,18 +1124,19 @@ pub(crate) fn prefix_base(prefix: &Path) -> PathBuf {
     }
 }
 
-/// Writes a file's new part, `[from, to)`, once in order, before the run. Windows keeps how far a file has
-/// been written: a write past that point waits while it writes zeros up to it, so on a new file a random
-/// write far in waits for gigabytes, and the run shows no I/O for seconds or minutes.
-fn lay_out(path: &Path, from: u64, to: u64) -> Result<()> {
+/// Writes a file's new part, `[from, to)`, once in order, before the run, where it could not be made
+/// sparse (`why`). Windows keeps how far a file has been written: a write past that point waits while it
+/// writes zeros up to it, so on a new file a random write far in waits for gigabytes, and the run shows no
+/// I/O for seconds or minutes.
+fn lay_out(path: &Path, from: u64, to: u64, why: &str) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     if from >= to {
         return Ok(());
     }
     let started = Instant::now();
     println!(
-        "# {}: writing its {:.1} MiB once, in order (Windows makes a write past a new file's written end \
-         wait while it writes zeros up to it)",
+        "# {}: writing its {:.1} MiB once, in order: it cannot be sparse ({why}), and Windows makes a \
+         write past a file's written end wait while it writes zeros up to it",
         path.display(),
         (to - from) as f64 / 1048576.
     );
@@ -2447,7 +2452,7 @@ mod tests {
             .unwrap()
             .set_len(3 << 20)
             .unwrap();
-        super::lay_out(&file, 4096, 3 << 20).unwrap();
+        super::lay_out(&file, 4096, 3 << 20, "a test").unwrap();
         let data = std::fs::read(&file).unwrap();
         assert_eq!(data.len(), 3 << 20);
         assert!(data[..4096].iter().all(|&b| b == 7) && data[4096..].iter().all(|&b| b == 0));

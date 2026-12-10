@@ -44,6 +44,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Marks a new file sparse before it is sized, so the parts not yet written stay unallocated. Windows
+/// otherwise makes a write past a file's written end wait while it writes zeros up to it; other systems
+/// size a file sparse already.
+#[cfg(windows)]
+pub fn make_sparse(path: &std::path::Path) -> io::Result<()> {
+    windows::set_sparse(path)
+}
+
+/// Other systems size a file sparse already.
+#[cfg(not(windows))]
+pub fn make_sparse(_path: &std::path::Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// The backend a `--backend auto` run picks on this platform.
 pub fn default_backend() -> Backend {
     Native::default_backend()
