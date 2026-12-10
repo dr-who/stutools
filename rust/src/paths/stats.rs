@@ -108,11 +108,24 @@ pub fn print_totals() {
     }
 }
 
-/// The per-path table: the numbers, then the ALUA state, then the path last, since a path's length varies
-/// and the columns before it then line up.
+/// The per-path table: the numbers, then the ALUA state, then the path's portal and target last, since a
+/// target name's length varies and the columns before it then line up. A label is `PORTAL TARGET`: a
+/// portal has no space in it.
 fn table(totals: &[(String, PathStats)]) -> Vec<String> {
+    let split = |label: &str| -> (String, String) {
+        match label.split_once(' ') {
+            Some((portal, target)) => (portal.into(), target.into()),
+            None => (label.into(), String::new()),
+        }
+    };
+    let width = totals
+        .iter()
+        .map(|(label, _)| split(label).0.len())
+        .max()
+        .unwrap_or(0)
+        .max("portal".len());
     let mut lines = vec![format!(
-        "  {:>10}{:>10}{:>10}{:>12}{:>12}{:>12}{:>11}{:>8}{:>12}{:>8}  {:<13}  path",
+        "  {:>10}{:>10}{:>10}{:>12}{:>12}{:>12}{:>11}{:>8}{:>12}{:>8}  {:<13}  {:<width$}  target",
         "ops",
         "reads",
         "writes",
@@ -123,9 +136,11 @@ fn table(totals: &[(String, PathStats)]) -> Vec<String> {
         "drops",
         "reconnects",
         "max qd",
-        "ALUA"
+        "ALUA",
+        "portal"
     )];
     for (label, t) in totals {
+        let (portal, target) = split(label);
         let ops = t.reads + t.writes;
         let avg = if ops == 0 {
             0.0
@@ -133,7 +148,7 @@ fn table(totals: &[(String, PathStats)]) -> Vec<String> {
             t.nanos_total as f64 / ops as f64 / 1e6
         };
         lines.push(format!(
-            "  {:>10}{:>10}{:>10}{:>12.1}{:>12.3}{:>12.3}{:>11}{:>8}{:>12}{:>8}  {:<13}  {label}",
+            "  {:>10}{:>10}{:>10}{:>12.1}{:>12.3}{:>12.3}{:>11}{:>8}{:>12}{:>8}  {:<13}  {portal:<width$}  {target}",
             ops,
             t.reads,
             t.writes,
@@ -153,7 +168,7 @@ fn table(totals: &[(String, PathStats)]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_path_is_last_so_the_columns_line_up() {
+    fn the_portal_and_target_are_last_each_under_its_heading() {
         let mut short = super::PathStats::default();
         short.record(false, 4096, 1_000_000);
         short.alua = Some(1);
@@ -169,14 +184,24 @@ mod tests {
                 long,
             ),
         ]);
-        let at = lines[0].find("path").unwrap();
-        assert!(lines[1][at..].starts_with("10.0.0.1:3260"), "{lines:#?}");
+        let column = |heading: &str| lines[0].find(heading).unwrap();
         assert!(
-            lines[2][at..].starts_with("172.16.10.107:3260"),
+            lines[1][column("portal")..].starts_with("10.0.0.1:3260 "),
             "{lines:#?}"
         );
-        let alua = lines[0].find("ALUA").unwrap();
-        assert!(lines[1][alua..].starts_with("non-optimized"));
-        assert!(lines[2][alua..].starts_with("optimized"));
+        assert!(
+            lines[2][column("portal")..].starts_with("172.16.10.107:3260 "),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[1][column("target")..].starts_with("iqn.a:b"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[2][column("target")..].starts_with("iqn.2026-10.com.exaba:"),
+            "{lines:#?}"
+        );
+        assert!(lines[1][column("ALUA")..].starts_with("non-optimized"));
+        assert!(lines[2][column("ALUA")..].starts_with("optimized"));
     }
 }

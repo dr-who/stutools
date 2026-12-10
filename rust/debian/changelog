@@ -1,3 +1,12 @@
+stutools (3.0.13-1) unstable; urgency=medium
+
+  * The per-path table has a portal and a target column, each under its
+    heading.
+  * A test runs -F writes, then reads, for -t 10 on every platform: about
+    10 s each, with I/O in every second (and a sparse file on Windows).
+
+ -- Stuart Inglis <stuart.inglis@gmail.com>  Fri, 11 Dec 2026 01:30:00 +1300
+
 stutools (3.0.12-1) unstable; urgency=medium
 
   * Windows: a new file is sparse (FSCTL_SET_SPARSE), as on Linux and

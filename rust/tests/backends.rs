@@ -1024,30 +1024,83 @@ fn windows_drive_root_explains_filesystem_and_raw_volume() {
     }
 }
 
-#[cfg(windows)]
+/// The ops a second a progress line shows for `column` (read or write).
+fn per_second(line: &str, column: &str) -> u64 {
+    let after = &line[line.find(&format!("{column} ")).unwrap()..];
+    let count = &after[after.find('(').unwrap() + 1..after.find(" IOPS").unwrap()];
+    count.trim().replace(',', "").parse().unwrap()
+}
+
+/// A -F run for -t 10 takes about 10 s and does I/O in every second of it on Windows: a write to new files,
+/// then a read of them. On Windows a new file is sparse; one that is not makes a write past its written end wait
+/// while Windows writes zeros up to it, and seconds go by with no I/O.
 #[test]
-fn a_new_windows_file_is_sparse_and_random_writes_run_at_once() {
-    use std::os::windows::fs::MetadataExt;
-    let prefix = std::env::temp_dir().join(format!("spit-sparse-{}", std::process::id()));
-    let out = Command::new(env!("CARGO_BIN_EXE_spit"))
-        .arg("-F")
-        .arg(&prefix)
-        .args(["-G", "4GiB", "-c", "ws0k4q32", "-t", "2", "-s", "0.5"])
-        .output()
-        .unwrap();
-    let file = std::path::PathBuf::from(format!("{}.0001", prefix.display()));
-    let attributes = fs::metadata(&file).map(|m| m.file_attributes());
-    let _ = fs::remove_file(&file);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stderr}");
-    // FILE_ATTRIBUTE_SPARSE_FILE
-    assert!(attributes.unwrap() & 0x200 != 0, "not sparse");
-    // The first half second already wrote: no wait while 4 GiB of zeros are written.
-    let first = stderr
-        .lines()
-        .find(|l| l.starts_with('['))
-        .unwrap_or_default();
-    assert!(!first.contains("write       0 MB/s"), "{stderr}");
+fn a_ten_second_prefix_run_does_io_every_second() {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("spit-ten-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let prefix = dir.join("t");
+    for (workload, column) in [("ws0k4q32", "write"), ("rs0k4q32", "read")] {
+        let started = std::time::Instant::now();
+        let out = Command::new(env!("CARGO_BIN_EXE_spit"))
+            .arg("-F")
+            .arg(&prefix)
+            .args(["-G", "2GiB", "-c", workload, "-t", "10"])
+            .output()
+            .unwrap();
+        let seconds = started.elapsed().as_secs_f64();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let fail = |why: String| {
+            let _ = fs::remove_dir_all(&dir);
+            panic!("-c {workload} -t 10: {why}\n{stdout}{stderr}");
+        };
+        if !out.status.success() {
+            fail("failed".into());
+        }
+        if !(9.5..16.).contains(&seconds) {
+            fail(format!("took {seconds:.1} s"));
+        }
+        let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with('[')).collect();
+        if lines.len() < 9 {
+            fail(format!("{} progress lines", lines.len()));
+        }
+        // Every second on Windows, where a write past a file's written end used to wait. Elsewhere most:
+        // a virtual machine's disk can stall for seconds with every request in flight, and spit says so.
+        let idle: Vec<&&str> = lines
+            .iter()
+            .filter(|l| per_second(l, column) == 0)
+            .collect();
+        let allowed = if cfg!(windows) { 0 } else { lines.len() / 2 };
+        if idle.len() > allowed {
+            fail(format!(
+                "{} seconds with no {column}s: {}",
+                idle.len(),
+                idle[0]
+            ));
+        }
+        // Written past the harness's capture, so the CI log shows each platform's numbers.
+        let fewest = lines
+            .iter()
+            .map(|l| per_second(l, column))
+            .min()
+            .unwrap_or(0);
+        let _ = writeln!(
+            std::io::stderr(),
+            "-F -c {workload} -t 10: {seconds:.1} s, {} progress lines, fewest {column}s in a second {fewest}",
+            lines.len()
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let file = std::path::PathBuf::from(format!("{}.0001", prefix.display()));
+            // FILE_ATTRIBUTE_SPARSE_FILE
+            if fs::metadata(&file).unwrap().file_attributes() & 0x200 == 0 {
+                fail(format!("{} is not sparse", file.display()));
+            }
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 // Opt in only on a host where an administrator has authorized raw reads.
